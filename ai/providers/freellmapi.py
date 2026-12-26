@@ -107,6 +107,13 @@ class FreeLLMAPIProvider(AIProvider):
                             attempt + 1, sanitise(str(exc)))
                 if attempt < self.max_retries:
                     time.sleep(min(2 ** attempt, 8))
+        # ConnectTimeout is both a ConnectionError and a Timeout: a server that
+        # cannot be reached (refused or unreachable, often a timeout on Windows)
+        # must be reported as "unreachable", so ConnectionError is checked first.
+        if isinstance(last_exc, requests.ConnectionError):
+            raise ProviderError(
+                "Impossible de joindre FreeLLMAPI. Vérifiez que le proxy est démarré "
+                f"et que l'URL est correcte ({self.base_url}).", provider=self.name)
         if isinstance(last_exc, requests.Timeout):
             raise ProviderTimeoutError(
                 f"Délai dépassé ({self.timeout_s} s) en attendant FreeLLMAPI.",
