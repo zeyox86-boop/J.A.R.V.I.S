@@ -56,3 +56,15 @@ def test_message_is_routed_to_pc_when_mode_on(tmp_path):
         win.chat.set_busy(False)
         win.close()
         mem.close()
+
+
+def test_pc_mode_not_restored_without_consent(tmp_path):
+    win, mem = _window(tmp_path)
+    try:
+        win.settings.update(pc_control_enabled=True, pc_control_consented=False)
+        win._restore_pc_mode()
+        assert win.chat.pc_toggle.isChecked() is False
+        assert win.pc.status is None
+    finally:
+        win.close()
+        mem.close()

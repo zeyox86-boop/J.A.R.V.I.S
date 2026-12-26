@@ -58,6 +58,8 @@ class AppSettings:
     continuous_listening: bool = False         # HUD: listen again after each answer
     muted: bool = False                        # HUD: no speech output
     wake_word_enabled: bool = True             # say "Jarvis" to open the bubble and talk
+    pc_control_consented: bool = False         # user accepted the PC-control consent once
+    pc_control_enabled: bool = False           # PC-control mode was on when JARVIS last closed
     extra: dict = field(default_factory=dict)
 
 

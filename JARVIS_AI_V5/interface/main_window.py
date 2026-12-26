@@ -131,6 +131,7 @@ class MainWindow(QMainWindow):
         self._turn_spoken = False     # the current exchange must be read aloud
         self._mic_broken = False      # PyAudio/microphone missing: stop all mic retries
         self._confirm_box: QMessageBox | None = None  # open PC confirmation, if any
+        self._voice_error_shown = False
         self.pc = PcController(parent=self)
         self.pc.confirm_requested.connect(self._on_pc_confirm)
         self.pc.ask_requested.connect(self._on_pc_ask)
@@ -170,6 +171,7 @@ class MainWindow(QMainWindow):
         if settings.settings.auto_detect_local:
             QTimer.singleShot(300, self.detect_providers)
         QTimer.singleShot(800, self._start_wake)
+        QTimer.singleShot(1200, self._restore_pc_mode)
 
     # ================================================================ layout
     def _build_ui(self) -> None:
@@ -620,9 +622,14 @@ class MainWindow(QMainWindow):
     def _on_pc_toggle(self, checked: bool) -> None:
         """Activation explicite : consentement, puis préparation du moteur (Ollama, arrêt d'urgence)."""
         if not checked:
+            self.settings.update(pc_control_enabled=False)
             self.pc.shutdown()
             self.chat.add_system("Contrôle du PC désactivé.")
             self._refresh_capabilities()
+            return
+        if self.settings.settings.pc_control_consented:
+            self.settings.update(pc_control_enabled=True)
+            self._start_pc_engine()
             return
         answer = QMessageBox.question(
             self, "Activer le contrôle du PC",
@@ -640,6 +647,10 @@ class MainWindow(QMainWindow):
             self.chat.pc_toggle.blockSignals(False)
             self._refresh_capabilities()
             return
+        self.settings.update(pc_control_consented=True, pc_control_enabled=True)
+        self._start_pc_engine()
+
+    def _start_pc_engine(self) -> None:
         self.chat.add_system("Contrôle du PC activé : vérification d'Ollama et du moteur…")
         worker = FunctionWorker(self.pc.ensure_runtime, parent=self)
         worker.succeeded.connect(lambda _r: self.chat.add_system(self._pc_status_line()))
@@ -647,6 +658,15 @@ class MainWindow(QMainWindow):
         self._track(worker)
         worker.start()
         self._refresh_capabilities()
+
+    def _restore_pc_mode(self) -> None:
+        """Re-enable the PC mode at startup if it was on and consent was already given."""
+        if not (self.settings.settings.pc_control_enabled and self.settings.settings.pc_control_consented):
+            return
+        self.chat.pc_toggle.blockSignals(True)
+        self.chat.pc_toggle.setChecked(True)
+        self.chat.pc_toggle.blockSignals(False)
+        self._start_pc_engine()
 
     def _pc_status_line(self) -> str:
         st = self.pc.status
@@ -700,11 +720,17 @@ class MainWindow(QMainWindow):
         self._set_state("idle", "Arrêt d'urgence demandé")
 
     # ================================================================ voice
+    def _voice_error(self, message: str) -> None:
+        self.statusBar().showMessage(f"Voix : {message}", 8000)
+        if not self._voice_error_shown:
+            self._voice_error_shown = True
+            self.chat.add_system(f"La voix ne peut pas parler : {message} "
+                                 "Vérifiez la sortie audio de Windows et les voix installées.")
+
     def _speak_async(self, text: str, then=None) -> None:
         worker = FunctionWorker(self.tts.speak, text, parent=self)
         worker.succeeded.connect(lambda _r: then() if then else None)
-        worker.failed.connect(lambda m: (self.statusBar().showMessage(f"Voix : {m}", 6000),
-                                         then() if then else None))
+        worker.failed.connect(lambda m: (self._voice_error(m), then() if then else None))
         self._track(worker)
         worker.start()
 

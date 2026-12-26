@@ -130,6 +130,24 @@ def pick_voice(voices: list, preferred: str = "") -> tuple[str | None, str]:
     return None, "Aucune voix française installée : voix par défaut de Windows utilisée."
 
 
+def _com_initialise() -> bool:
+    """Initialise COM for the current thread (Windows only). Returns True if it was done."""
+    try:
+        import pythoncom  # type: ignore  # provided by pywin32 on Windows
+    except Exception:  # noqa: BLE001 - not on Windows / pywin32 missing
+        return False
+    pythoncom.CoInitialize()
+    return True
+
+
+def _com_release() -> None:
+    try:
+        import pythoncom  # type: ignore
+        pythoncom.CoUninitialize()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 class TextToSpeech:
     """pyttsx3 engines must be created and used on one thread: a lock serialises calls."""
 
@@ -155,13 +173,20 @@ class TextToSpeech:
         if pyttsx3 is None:
             raise VoiceError("pyttsx3 n'est pas installé : synthèse vocale indisponible.")
         with self._lock:
-            engine = pyttsx3.init()
+            # SAPI5 (Windows) needs COM initialised on the thread that speaks; the
+            # speech runs on a Qt worker thread, where it is not initialised by default.
+            com = _com_initialise()
             try:
-                self._configure(engine)
-                engine.say(text)
-                engine.runAndWait()
+                engine = pyttsx3.init()
+                try:
+                    self._configure(engine)
+                    engine.say(text)
+                    engine.runAndWait()
+                finally:
+                    engine.stop()
             finally:
-                engine.stop()
+                if com:
+                    _com_release()
 
     def list_voices(self) -> list[str]:
         if pyttsx3 is None:
