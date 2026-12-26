@@ -32,6 +32,7 @@ class AgentWindow(ctk.CTk):
         self.configure(fg_color=BG)
         self._busy = False
         self.runtime = None
+        self._speech_lock = threading.Lock()
         self._calls: queue.Queue = queue.Queue()
         self._build()
         self.after(50, self._poll)
@@ -101,6 +102,7 @@ class AgentWindow(ctk.CTk):
                 "Confirmation requise", text + "\n\nAutoriser cette action ?", parent=self))
 
         def ask(question: str) -> str:
+            self._say(question)
             value = self._ui_call(lambda: simpledialog.askstring(
                 "JARVIS demande", question, parent=self))
             return value or ""
@@ -172,14 +174,21 @@ class AgentWindow(ctk.CTk):
             return
         verdict = "RÉUSSI" if report.success else "NON TERMINÉ"
         self.log_line(f"[{verdict}] {report.summary}")
-        if report.success and self.runtime.settings.tts_enabled:
-            threading.Thread(target=self._speak, args=(report.summary,), daemon=True).start()
+        spoken = report.summary if report.success else f"Je n'ai pas pu terminer. {report.summary}"
+        self._say(spoken)
+
+    def _say(self, text: str) -> None:
+        """Lit ``text`` à voix haute dans un thread ; les lectures ne se chevauchent jamais."""
+        if self.runtime is None or not self.runtime.settings.tts_enabled or not text.strip():
+            return
+        threading.Thread(target=self._speak, args=(text,), daemon=True).start()
 
     def _speak(self, text: str) -> None:
-        try:
-            speak(text, self.runtime.estop)
-        except VoiceError as exc:
-            self._post(self.log_line, f"Voix : {exc}")
+        with self._speech_lock:
+            try:
+                speak(text, self.runtime.estop)
+            except VoiceError as exc:
+                self._post(self.log_line, f"Voix : {exc}")
 
     def voice_input(self) -> None:
         if self._busy or self.runtime is None:
