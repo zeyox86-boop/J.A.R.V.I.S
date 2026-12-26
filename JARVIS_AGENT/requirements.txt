@@ -1,0 +1,11 @@
+requests>=2.31,<3
+pillow>=10.0
+pyautogui>=0.9.54
+pyperclip>=1.8.2
+send2trash>=1.8
+pynput>=1.7.6
+customtkinter>=5.2
+pyttsx3>=2.90
+SpeechRecognition>=3.10
+PyAudio>=0.2.14; sys_platform == "win32"
+playwright>=1.47

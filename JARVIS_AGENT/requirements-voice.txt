@@ -1,0 +1,2 @@
+# Reconnaissance vocale locale (Whisper). Optionnel : sans lui, le moteur Google est utilisé.
+faster-whisper>=1.0
