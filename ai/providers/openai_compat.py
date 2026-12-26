@@ -80,7 +80,8 @@ class OpenAICompatibleProvider(AIProvider):
     def _raise_for_status(self, resp: requests.Response) -> None:
         if resp.status_code < 400:
             return
-        body = sanitise(resp.text[:500]) if resp.text else ""
+        raw_body = resp.content[:500].decode("utf-8", errors="replace") if resp.content else ""
+        body = sanitise(raw_body)
         if resp.status_code == 401:
             raise ProviderAuthError(f"Clé API refusée par {self.name} (401).",
                                     status_code=401, provider=self.name, response=body)
@@ -206,7 +207,10 @@ class OpenAICompatibleProvider(AIProvider):
         with resp:
             self._raise_for_status(resp)
             self.last_routed_via = resp.headers.get("X-Routed-Via", "")
-            for raw in resp.iter_lines(decode_unicode=True):
+            # Decode explicitly as UTF-8: requests falls back to ISO-8859-1 when a
+            # stream has no charset, which turns accents into mojibake.
+            for raw_bytes in resp.iter_lines():
+                raw = raw_bytes.decode("utf-8", errors="replace").rstrip("\r")
                 if not raw or not raw.startswith("data:"):
                     continue
                 data = raw[5:].strip()

@@ -34,6 +34,16 @@ try:  # pragma: no cover
 except Exception:  # noqa: BLE001
     sr = None  # type: ignore
 
+try:  # pragma: no cover - the microphone backend needs PyAudio
+    import pyaudio  # type: ignore  # noqa: F401
+except Exception:  # noqa: BLE001
+    pyaudio = None  # type: ignore
+
+MIC_MISSING_MESSAGE = (
+    "PyAudio n'est pas installé : le microphone est indisponible. "
+    "Installez-le avec « pip install PyAudio » dans l'environnement de JARVIS."
+)
+
 
 @dataclass
 class VoiceAvailability:
@@ -45,12 +55,13 @@ class VoiceAvailability:
 
 def availability() -> VoiceAvailability:
     tts_ok = pyttsx3 is not None
-    stt_ok = sr is not None
+    stt_ok = sr is not None and pyaudio is not None
     return VoiceAvailability(
         tts=tts_ok,
         stt=stt_ok,
         tts_reason="pyttsx3 disponible" if tts_ok else "pyttsx3 non installé",
-        stt_reason="SpeechRecognition disponible" if stt_ok else "SpeechRecognition non installé",
+        stt_reason="SpeechRecognition et micro disponibles" if stt_ok else
+        ("SpeechRecognition non installé" if sr is None else MIC_MISSING_MESSAGE),
     )
 
 
@@ -135,6 +146,8 @@ class SpeechToText:
             raise VoiceError("SpeechRecognition n'est pas installé : reconnaissance vocale indisponible.")
         recognizer = sr.Recognizer()
         self.last_levels = []
+        if pyaudio is None:
+            raise VoiceError(MIC_MISSING_MESSAGE)
         try:
             with sr.Microphone() as source:
                 recognizer.adjust_for_ambient_noise(source, duration=0.5)
@@ -142,6 +155,8 @@ class SpeechToText:
                                           phrase_time_limit=self.phrase_limit_s)
         except OSError as exc:
             raise VoiceError(f"Microphone inaccessible : {exc}") from exc
+        except AttributeError as exc:  # SpeechRecognition raises this when PyAudio is missing
+            raise VoiceError(MIC_MISSING_MESSAGE) from exc
         except sr.WaitTimeoutError as exc:
             raise VoiceError("Aucune parole détectée.") from exc
         self.last_levels = audio_levels(audio.get_raw_data(), audio.sample_width)

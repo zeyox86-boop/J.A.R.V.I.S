@@ -43,7 +43,7 @@ docs/        intégration FreeLLMAPI et procédure de compilation
 ## Démarrage en développement (Windows)
 
 1. Installer Python 3.10 ou plus récent.
-2. Double-cliquer sur `RUN_DEV.bat` (ou `python main.py`).
+2. Double-cliquer sur `RUN_DEV.bat` : il crée l'environnement `.venv`, installe automatiquement toutes les dépendances (y compris PyAudio pour le micro) et lance l'application. Les dépendances ne sont réinstallées que si `requirements.txt` change.
 3. Dans **Paramètres** : vérifier l'URL FreeLLMAPI (`http://localhost:3001/v1` par défaut,
    ou `http://127.0.0.1:31415/v1` pour l'application de bureau FreeLLMAPI), saisir la clé
    unifiée (`freellmapi-…`), enregistrer, puis **Tester la connexion**.

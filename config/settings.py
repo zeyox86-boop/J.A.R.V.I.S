@@ -37,7 +37,7 @@ class AppSettings:
     api_max_tokens: int = 1024
     api_stream: bool = True
     system_prompt_file: str = "system_prompt.txt"
-    voice_enabled: bool = False
+    voice_enabled: bool = True             # JARVIS speaks its answers (pyttsx3)
     voice_tts_rate: int = 175
     voice_tts_volume: float = 1.0
     voice_stt_timeout_s: int = 6
