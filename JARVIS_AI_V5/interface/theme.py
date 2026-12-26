@@ -33,10 +33,11 @@ QLabel#title {{ color: {ARC_BLUE.name()}; font-size: 30px; font-weight: bold; le
 QLabel#state {{ color: {ARC_BLUE.name()}; font-size: 18px; font-weight: bold; letter-spacing: 3px; }}
 QLabel#panelTitle {{ color: {ARC_BLUE.name()}; font-size: 11px; font-weight: bold; letter-spacing: 1px; }}
 QFrame#panel {{
-    background-color: {PANEL_BG};
-    border: 1px solid {BORDER};
-    border-radius: 6px;
+    background-color: rgba(16, 40, 60, 175);
+    border: 1px solid rgba(110, 200, 235, 90);
+    border-radius: 8px;
 }}
+QLabel#brand {{ color: #dff8ff; font-size: 30px; font-weight: bold; letter-spacing: 8px; }}
 QLabel#chip {{
     background-color: #071520;
     border: 1px solid {BORDER};
@@ -92,5 +93,10 @@ QCheckBox {{ color: {TEXT}; spacing: 6px; }}
 QStatusBar {{ background: #030810; color: {TEXT_DIM}; border-top: 1px solid {BORDER}; }}
 QScrollArea {{ background: transparent; border: none; }}
 QScrollBar:vertical {{ background: #071520; width: 10px; }}
+QFrame#panel QTextEdit, QFrame#panel QLineEdit, QFrame#panel QListWidget {{
+    background-color: rgba(4, 16, 28, 160);
+}}
+QPushButton#nav {{ padding: 3px 9px; font-size: 10px; }}
+QPushButton#small {{ padding: 5px 8px; font-size: 11px; }}
 QScrollBar::handle:vertical {{ background: {ARC_BLUE_DIM.name()}; border-radius: 4px; min-height: 20px; }}
 """

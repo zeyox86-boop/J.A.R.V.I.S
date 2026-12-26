@@ -91,11 +91,17 @@ class Assistant:
             raise ProviderError("Message vide.")
         messages = self._build_messages(text)
         chunks: list[str] = []
-        for piece in self.provider.stream_chat(messages):
-            chunks.append(piece)
-            if on_chunk:
-                on_chunk(piece)
-            yield piece
+        try:
+            for piece in self.provider.stream_chat(messages):
+                chunks.append(piece)
+                if on_chunk:
+                    on_chunk(piece)
+                yield piece
+        except GeneratorExit:
+            # « Arrêter » : on garde dans la transcription ce qui a déjà été dit.
+            if chunks:
+                self.record(text, "".join(chunks) + " […]")
+            raise
         full = "".join(chunks)
         if not full:
             raise ProviderError("FreeLLMAPI a renvoyé une réponse vide.")
@@ -103,6 +109,15 @@ class Assistant:
         self.memory.add_message(self.conversation_id, "user", text)
         self.memory.add_message(self.conversation_id, "assistant", full,
                                 routed_via=getattr(self.provider, "last_routed_via", ""))
+
+
+    def record(self, user_text: str, reply: str, routed_via: str = "", role: str = "assistant") -> None:
+        """Enregistre un échange qui n'est pas passé par le chat IA (action PC, erreur)."""
+        if self.conversation_id is None:
+            self.new_conversation(title=user_text[:60] or "Conversation")
+        self._maybe_rename(user_text)
+        self.memory.add_message(self.conversation_id, "user", user_text)
+        self.memory.add_message(self.conversation_id, role, reply, routed_via=routed_via)
 
 
 def check_prompt_file(file_name: str = "system_prompt.txt") -> Path:

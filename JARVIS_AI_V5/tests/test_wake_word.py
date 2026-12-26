@@ -29,7 +29,7 @@ def qapp():
 def test_bubble_shows_and_dismisses(qapp):
     from interface.bubble import BubbleWindow
     bubble = BubbleWindow()
-    assert not bubble._pixmap.isNull(), "bubble artwork must load from assets/icons/bubble.png"
+    assert not bubble.grab().isNull()      # the orb is drawn in code, no artwork file needed
     bubble.show_listening("Je vous écoute…")
     qapp.processEvents()
     assert bubble.isVisible()

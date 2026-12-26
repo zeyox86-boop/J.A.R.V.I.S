@@ -20,10 +20,12 @@ class AnswerCard(QWidget):
     def __init__(self, bubble: QWidget) -> None:
         super().__init__(None, Qt.WindowType.FramelessWindowHint
                          | Qt.WindowType.WindowStaysOnTopHint
-                         | Qt.WindowType.Tool)
+                         | Qt.WindowType.Tool
+                         | Qt.WindowType.WindowDoesNotAcceptFocus)
         self._bubble = bubble
         self._question = ""
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setFixedWidth(CARD_WIDTH)
         self.setToolTip("Cliquez pour fermer")
 

@@ -49,8 +49,8 @@ def test_message_is_routed_to_pc_when_mode_on(tmp_path):
         win.chat.pc_toggle.blockSignals(True)
         win.chat.pc_toggle.setChecked(True)
         win.chat.pc_toggle.blockSignals(False)
-        win.send_message("ouvre le Bloc-notes")
-        assert routed == ["ouvre le Bloc-notes"]
+        win.send_message("ouvre le Bloc-notes et écris bonjour")   # phrase composée : agent
+        assert routed == ["ouvre le Bloc-notes et écris bonjour"]
         assert win.chat.send_btn.isEnabled() is False  # busy while the PC run is in progress
     finally:
         win.chat.set_busy(False)

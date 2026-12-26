@@ -13,11 +13,12 @@ the secure store, the speech engines and the SQLite action log.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
-    QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-    QInputDialog, QMainWindow, QMessageBox, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
+    QDialog, QFileDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+    QGridLayout, QInputDialog, QMainWindow, QMessageBox, QPushButton, QStackedWidget, QVBoxLayout,
+    QWidget,
 )
 
 from actions.registry import ActionManager, open_logs_folder
@@ -32,10 +33,13 @@ from interface.components.arc_reactor import ArcReactorWidget
 from interface.answer_card import AnswerCard
 from interface.bubble import BubbleWindow
 from interface.components.chat_widget import ChatWidget
-from interface.hud import Chip, Panel, RingGauge, TapButton, Waveform
+from interface.history import HistoryDialog
+from interface.hud import Backdrop, Chip, Panel, RingGauge, TapButton, Waveform
+from interface.orb import OrbWidget
 from interface.pages.settings_page import SettingsPage
 from interface.theme import STYLESHEET
 from interface.workers import ChatStreamWorker, FunctionWorker, PollingWorker
+from pc_control import quick
 from pc_control.bridge import PcController
 from memory.database import MemoryStore
 from security.secrets import SecretStore
@@ -46,71 +50,16 @@ log = get_logger("ui.main")
 
 STATE_TEXT = {
     "idle": "PRÊT",
-    "thinking": "RÉFLEXION",
-    "listening": "ÉCOUTE",
+    "thinking": "RÉFLEXION…",
+    "listening": "ÉCOUTE…",
+    "speaking": "JE PARLE",
     "error": "ERREUR",
 }
 
 
-class MemoryDialog(QDialog):
-    """Conversation list from SQLite: open, create, delete."""
-
-    def __init__(self, memory: MemoryStore, parent=None):
-        super().__init__(parent)
-        self.memory = memory
-        self.selected_id: int | None = None
-        self.setWindowTitle("Mémoire — conversations")
-        self.resize(520, 420)
-        self.list = QListWidget()
-        self._ids: list[int] = []
-        self._reload()
-        open_btn = QPushButton("Ouvrir")
-        open_btn.clicked.connect(self._open)
-        new_btn = QPushButton("Nouvelle")
-        new_btn.clicked.connect(self._new)
-        del_btn = QPushButton("Supprimer")
-        del_btn.setProperty("role", "danger")
-        del_btn.clicked.connect(self._delete)
-        row = QHBoxLayout()
-        for b in (open_btn, new_btn, del_btn):
-            row.addWidget(b)
-        lay = QVBoxLayout(self)
-        lay.addWidget(self.list, 1)
-        lay.addLayout(row)
-        self.list.itemDoubleClicked.connect(lambda *_: self._open())
-
-    def _reload(self) -> None:
-        self.list.clear()
-        self._ids = []
-        for c in self.memory.list_conversations():
-            self._ids.append(c["id"])
-            self.list.addItem(f"#{c['id']}  {c['title']}  ({c['updated_at']})")
-
-    def _current(self) -> int | None:
-        row = self.list.currentRow()
-        return self._ids[row] if 0 <= row < len(self._ids) else None
-
-    def _open(self) -> None:
-        conv = self._current()
-        if conv is not None:
-            self.selected_id = conv
-            self.accept()
-
-    def _new(self) -> None:
-        self.selected_id = None
-        self.accept()
-
-    def _delete(self) -> None:
-        conv = self._current()
-        if conv is None:
-            return
-        if QMessageBox.question(self, "Supprimer", f"Supprimer la conversation #{conv} ?") \
-                == QMessageBox.StandardButton.Yes:
-            self.memory.delete_conversation(conv)
-            self._reload()
-
-
 class MainWindow(QMainWindow):
+    mic_level = Signal(float)     # niveau réel du micro, émis par le thread d'écoute
+
     def __init__(self, settings: SettingsManager, secrets: SecretStore,
                  memory: MemoryStore, actions: ActionManager, system_prompt: str):
         super().__init__()
@@ -132,12 +81,16 @@ class MainWindow(QMainWindow):
         self._mic_broken = False      # PyAudio/microphone missing: stop all mic retries
         self._confirm_box: QMessageBox | None = None  # open PC confirmation, if any
         self._voice_error_shown = False
+        self._speaking = False
+        self._last_text = ""          # dernière demande, pour la transcription
+        self._levels: list[float] = []
         self.pc = PcController(parent=self)
         self.pc.confirm_requested.connect(self._on_pc_confirm)
         self.pc.ask_requested.connect(self._on_pc_ask)
         self.pc.notify.connect(lambda m: self.statusBar().showMessage(m, 6000))
         self.pc.finished.connect(self._on_pc_done)
         self.pc.failed.connect(self._on_pc_failed)
+        self.pc.quick_finished.connect(self._on_quick_done)
         self.pc.status_changed.connect(lambda _s: self._refresh_capabilities())
         self.bubble = BubbleWindow()
         self.answer_card = AnswerCard(self.bubble)
@@ -150,19 +103,21 @@ class MainWindow(QMainWindow):
         self.provider = RoutedProvider(self.manager)
         self.assistant = Assistant(self.provider, memory, system_prompt,
                                    context_messages=settings.settings.memory_context_messages)
-        self.assistant.new_conversation()
-
         self.voice_status = availability()
         self.tts = TextToSpeech(settings.settings.voice_tts_rate, settings.settings.voice_tts_volume,
                                 settings.settings.voice_name)
         self.stt = SpeechToText(settings.settings.voice_stt_timeout_s,
                                 language=settings.settings.language)
         self.monitor = SystemMonitor()
+        self.stt.on_level = self.mic_level.emit
+        self.mic_level.connect(self._on_mic_level)
 
         self._build_ui()
         self._build_menu()
+        self.menuBar().setVisible(False)       # export : bouton HISTORIQUE
         self.refresh_providers()
         self.refresh_command_log()
+        self._restore_transcript()
 
         self.poller = PollingWorker(lambda: self.monitor.snapshot(check_network=True), 1500, self)
         self.poller.value.connect(self._on_snapshot)
@@ -175,10 +130,10 @@ class MainWindow(QMainWindow):
 
     # ================================================================ layout
     def _build_ui(self) -> None:
-        root = QWidget()
+        root = Backdrop()
         root.setObjectName("root")
         outer = QVBoxLayout(root)
-        outer.setContentsMargins(10, 8, 10, 8)
+        outer.setContentsMargins(16, 16, 16, 12)
         outer.setSpacing(8)
         outer.addLayout(self._build_topbar())
 
@@ -196,35 +151,74 @@ class MainWindow(QMainWindow):
 
     def _build_topbar(self) -> QHBoxLayout:
         bar = QHBoxLayout()
-        title = QLabel("J.A.R.V.I.S. AI V5.0")
-        title.setObjectName("panelTitle")
-        bar.addWidget(title)
         self.chip_system = Chip()
         self.chip_providers = Chip()
         self.chip_voice = Chip()
         self.chip_crypto = Chip()
         self.chip_net = Chip()
-        for chip in (self.chip_system, self.chip_providers, self.chip_voice,
-                     self.chip_crypto, self.chip_net):
-            bar.addWidget(chip)
-        bar.addStretch(1)
+
+        def chips(*widgets) -> QHBoxLayout:
+            row = QHBoxLayout()
+            for w in widgets:
+                row.addWidget(w)
+            return row
+
+        left = QVBoxLayout()
+        row = chips(self.chip_system, self.chip_voice)
+        row.addStretch(1)
+        left.addLayout(row)
+        row = chips(self.chip_net)
+        row.addStretch(1)
+        left.addLayout(row)
+
+        brand = QVBoxLayout()
+        brand.setSpacing(0)
+        title = QLabel("J.A.R.V.I.S.")
+        title.setObjectName("brand")
+        sub = QLabel("JUST A RATHER VERY INTELLIGENT SYSTEM · V5.0")
+        sub.setProperty("role", "dim")
+        for w in (title, sub):
+            w.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            brand.addWidget(w)
+
+        right = QVBoxLayout()
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(self.chip_providers)
+        row.addWidget(self.chip_crypto)
+        right.addLayout(row)
+        nav = QHBoxLayout()
+        nav.addStretch(1)
         for text, handler in (
             ("HUD", lambda: self.pages.setCurrentIndex(0)),
             ("PARAMÈTRES", lambda: self.pages.setCurrentIndex(1)),
-            ("MÉMOIRE", self.open_memory_dialog),
+            ("HISTORIQUE", self.open_memory_dialog),
             ("JOURNAUX", open_logs_folder),
         ):
             btn = QPushButton(text)
+            btn.setObjectName("nav")
             btn.clicked.connect(handler)
-            bar.addWidget(btn)
+            nav.addWidget(btn)
+        right.addLayout(nav)
+
+        bar.addLayout(left, 3)
+        bar.addLayout(brand, 4)
+        bar.addLayout(right, 3)
         return bar
 
     def _build_hud(self) -> QWidget:
         page = QWidget()
-        grid = QGridLayout(page)
-        grid.setSpacing(10)
+        columns = QHBoxLayout(page)
+        columns.setContentsMargins(0, 0, 0, 0)
+        columns.setSpacing(14)
 
-        # ---------- left column
+        def dim(text: str = "") -> QLabel:
+            label = QLabel(text)
+            label.setProperty("role", "dim")
+            label.setWordWrap(True)
+            return label
+
+        # ---------- left column : diagnostics, spectrum, transcript
         left = QWidget()
         lv = QVBoxLayout(left)
         lv.setContentsMargins(0, 0, 0, 0)
@@ -235,132 +229,90 @@ class MainWindow(QMainWindow):
         rings.addWidget(self.ring_cpu)
         rings.addWidget(self.ring_ram)
         diag.add_layout(rings)
-        self.disk_label = QLabel("Disque : N/A")
-        self.disk_label.setProperty("role", "dim")
-        self.uptime_label = QLabel("Uptime : N/A")
-        self.uptime_label.setProperty("role", "dim")
+        self.disk_label = dim("Disque : N/A")
+        self.uptime_label = dim("Uptime : N/A")
         diag.add(self.disk_label)
         diag.add(self.uptime_label)
         lv.addWidget(diag)
 
-        spectrum = Panel("Spectre vocal")
+        spectrum = Panel("Analyse vocale")
         self.spectrum = Waveform()
-        self.spectrum_label = QLabel("En veille — aucune capture audio")
-        self.spectrum_label.setProperty("role", "dim")
+        self.spectrum_label = dim("En veille — aucune capture audio")
         spectrum.add(self.spectrum)
         spectrum.add(self.spectrum_label)
         lv.addWidget(spectrum)
 
-        chat_panel = Panel("Chat avec J.A.R.V.I.S.")
+        transcript = Panel("Transcription")
         self.chat = ChatWidget()
+        self.chat.view.setMinimumHeight(110)
         self.chat.pc_toggle.toggled.connect(self._on_pc_toggle)
         self.chat.estop_btn.clicked.connect(self._on_estop)
         self.chat.send_requested.connect(self.send_message)
         self.chat.voice_requested.connect(self.listen_once)
         self.chat.stop_requested.connect(self.stop_stream)
-        chat_panel.add(self.chat, 1)
-        lv.addWidget(chat_panel, 1)
+        transcript.add(self.chat, 1)
+        lv.addWidget(transcript, 1)
 
-        # ---------- centre column
+        # ---------- centre column : orb, voice input, microphone
         centre = QWidget()
         cv = QVBoxLayout(centre)
         cv.setContentsMargins(0, 0, 0, 0)
-        title = QLabel("J.A.R.V.I.S.")
-        title.setObjectName("title")
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        sub = QLabel("JUST A RATHER VERY INTELLIGENT SYSTEM · V5.0")
-        sub.setProperty("role", "dim")
-        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        cog = QLabel("STARK INDUSTRIES AI COGNITIVE MATRIX")
-        cog.setProperty("role", "dim")
-        cog.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.reactor = ArcReactorWidget(animated=self.settings.settings.reactor_animation)
-        self.reactor.setMinimumSize(340, 340)
-        self.state_label = QLabel("PRÊT")
-        self.state_label.setObjectName("state")
-        self.state_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.state_detail = QLabel("")
-        self.state_detail.setProperty("role", "dim")
-        self.state_detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.state_detail.setWordWrap(True)
-        for w in (title, sub, cog):
-            cv.addWidget(w)
+        self.reactor = OrbWidget(animated=self.settings.settings.reactor_animation)
+        self.reactor.clicked.connect(self.listen_once)
         cv.addWidget(self.reactor, 1)
-        cv.addWidget(self.state_label)
-        cv.addWidget(self.state_detail)
 
-        entry = Panel("Entrée vocale")
+        entry_head = QHBoxLayout()
+        self.entry_label = dim("Entrée vocale")
+        entry_head.addWidget(self.entry_label)
+        cv.addLayout(entry_head)
         self.entry_wave = Waveform()
-        self.entry_label = QLabel("Aucune capture")
-        self.entry_label.setProperty("role", "dim")
-        entry.add(self.entry_wave)
-        entry.add(self.entry_label)
-        cv.addWidget(entry)
+        cv.addWidget(self.entry_wave)
 
         ptt_row = QHBoxLayout()
-        self.tap = TapButton("MIC")
-        self.tap.clicked.connect(self.listen_once)
         self.tap_label = QLabel("APPUYEZ POUR PARLER")
         self.tap_label.setObjectName("panelTitle")
-        self.tap_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.tap = TapButton()
+        self.tap.clicked.connect(self.listen_once)
         if not self.voice_status.stt:
             self.tap.setEnabled(False)
-            self.tap_label.setText("RECONNAISSANCE INDISPONIBLE")
+            self.tap_label.setText("MICRO INDISPONIBLE")
+
+        toggles = QGridLayout()
+        self.tog_mute = QPushButton("Muet")
+        self.tog_voice = QPushButton("Lecture vocale")
+        self.tog_continuous = QPushButton("Écoute continue")
+        self.tog_wake = QPushButton("Mot-clé « Jarvis »")
+        states = (self._muted, self.settings.settings.voice_enabled, self._continuous, self._wake_enabled)
+        handlers = (self._on_mute, self._on_voice_toggle, self._on_continuous, self._on_wake_toggle)
+        for i, (button, state, handler) in enumerate(zip(
+                (self.tog_mute, self.tog_voice, self.tog_continuous, self.tog_wake), states, handlers)):
+            button.setObjectName("small")
+            button.setCheckable(True)
+            button.setChecked(state)
+            button.toggled.connect(handler)
+            toggles.addWidget(button, i // 2, i % 2)
+
         ptt_row.addStretch(1)
-        ptt_row.addWidget(self.tap)
         ptt_row.addWidget(self.tap_label)
+        ptt_row.addWidget(self.tap)
+        ptt_row.addLayout(toggles)
         ptt_row.addStretch(1)
         cv.addLayout(ptt_row)
 
-        comm = Panel("Communicateur vocal")
-        toggles = QHBoxLayout()
-        self.tog_mute = QPushButton("Muet")
-        self.tog_mute.setCheckable(True)
-        self.tog_mute.setChecked(self._muted)
-        self.tog_mute.toggled.connect(self._on_mute)
-        self.tog_continuous = QPushButton("Écoute continue")
-        self.tog_continuous.setCheckable(True)
-        self.tog_continuous.setChecked(self._continuous)
-        self.tog_continuous.toggled.connect(self._on_continuous)
-        self.tog_voice = QPushButton("Lecture vocale")
-        self.tog_voice.setCheckable(True)
-        self.tog_voice.setChecked(self.settings.settings.voice_enabled)
-        self.tog_voice.toggled.connect(self._on_voice_toggle)
-        self.tog_wake = QPushButton("Mot-clé « Jarvis »")
-        self.tog_wake.setCheckable(True)
-        self.tog_wake.setChecked(self._wake_enabled)
-        self.tog_wake.toggled.connect(self._on_wake_toggle)
-        for b in (self.tog_mute, self.tog_voice):
-            toggles.addWidget(b)
-        comm.add_layout(toggles)
-        toggles2 = QHBoxLayout()
-        for b in (self.tog_continuous, self.tog_wake):
-            toggles2.addWidget(b)
-        comm.add_layout(toggles2)
-        self.reco_label = QLabel()
-        self.reco_label.setProperty("role", "dim")
-        self.tts_label = QLabel()
-        self.tts_label.setProperty("role", "dim")
-        comm.add(self.reco_label)
-        comm.add(self.tts_label)
-        cv.addWidget(comm)
-
-        # ---------- right column
+        # ---------- right column : reactor, protocols, telemetry, audio, log
         right = QWidget()
         rv = QVBoxLayout(right)
         rv.setContentsMargins(0, 0, 0, 0)
         rp = Panel("Réacteur — diagnostic")
         self.reactor_small = ArcReactorWidget(animated=self.settings.settings.reactor_animation)
-        self.reactor_small.setMinimumSize(180, 180)
-        self.reactor_info = QLabel("")
-        self.reactor_info.setProperty("role", "dim")
-        self.reactor_info.setWordWrap(True)
-        rp.add(self.reactor_small)
+        self.reactor_small.setMinimumSize(100, 100)
+        self.reactor_info = dim()
+        rp.add(self.reactor_small, 1)
         rp.add(self.reactor_info)
-        rv.addWidget(rp)
+        rv.addWidget(rp, 2)
 
         pp = Panel("Protocoles actifs")
-        proto = QGridLayout()
+        proto = QHBoxLayout()
         self.btn_diag = QPushButton("Diagnostic")
         self.btn_diag.clicked.connect(self.run_diagnostic)
         self.btn_test = QPushButton("Tester IA")
@@ -370,43 +322,38 @@ class MainWindow(QMainWindow):
         self.btn_standby = QPushButton("Veille")
         self.btn_standby.setCheckable(True)
         self.btn_standby.toggled.connect(self._on_standby)
-        proto.addWidget(self.btn_diag, 0, 0)
-        proto.addWidget(self.btn_test, 0, 1)
-        proto.addWidget(self.btn_detect, 1, 0)
-        proto.addWidget(self.btn_standby, 1, 1)
+        for button in (self.btn_diag, self.btn_test, self.btn_detect, self.btn_standby):
+            button.setObjectName("small")
+            proto.addWidget(button)
         pp.add_layout(proto)
         rv.addWidget(pp)
 
-        cp = Panel("Capacités réelles")
-        cp.setMinimumHeight(128)
-        self.tel_caps = QLabel()
-        self.tel_caps.setProperty("role", "dim")
-        self.tel_caps.setWordWrap(True)
-        cp.add(self.tel_caps)
-        rv.addWidget(cp)
-
-        tp = Panel("Télémétrie réelle")
-        self.tel_battery = QLabel()
-        self.tel_proc = QLabel()
-        self.tel_providers = QLabel()
-        self.tel_crypto = QLabel()
-        for w in (self.tel_battery, self.tel_proc, self.tel_providers, self.tel_crypto):
-            w.setProperty("role", "dim")
-            w.setWordWrap(True)
+        tp = Panel("Télémétrie")
+        self.tel_battery = dim()
+        self.tel_proc = dim()
+        self.tel_providers = dim()
+        self.tel_crypto = dim()
+        self.tel_caps = dim()
+        for w in (self.tel_battery, self.tel_proc, self.tel_providers, self.tel_crypto, self.tel_caps):
             tp.add(w)
         rv.addWidget(tp)
 
+        ap = Panel("Capteurs audio")
+        self.reco_label = dim()
+        self.tts_label = dim()
+        ap.add(self.reco_label)
+        ap.add(self.tts_label)
+        rv.addWidget(ap)
+
         lp = Panel("Journal des commandes")
         self.cmd_log = QListWidget()
+        self.cmd_log.setMinimumHeight(50)
         lp.add(self.cmd_log, 1)
         rv.addWidget(lp, 1)
 
-        grid.addWidget(left, 0, 0)
-        grid.addWidget(centre, 0, 1)
-        grid.addWidget(right, 0, 2)
-        grid.setColumnStretch(0, 3)
-        grid.setColumnStretch(1, 4)
-        grid.setColumnStretch(2, 3)
+        columns.addWidget(left, 3)
+        columns.addWidget(centre, 4)
+        columns.addWidget(right, 3)
         self._refresh_voice_labels()
         return page
 
@@ -539,13 +486,18 @@ class MainWindow(QMainWindow):
             self._stop_wake(then=lambda: self.send_message(text))
             return
         self._turn_spoken, self._voice_turn = self._voice_turn, False
+        self._last_text = text
         self.chat.add_user(text)
-        if self._turn_spoken:
+        if self._turn_spoken and self.bubble.isVisible():
             self.answer_card.show_exchange(text)   # question shown while JARVIS listens and answers
-        if self.chat.pc_toggle.isChecked():
+        command = quick.parse(text)
+        if command is not None:
+            self._run_quick(text, command)
+            return
+        if self.chat.pc_toggle.isChecked() and quick.is_action_request(text):
             self._run_pc(text)
             return
-        self.bubble.set_text("Je réfléchis…")
+        self.bubble.start_thinking()
         if not self.settings.settings.api_stream:
             self._send_blocking(text)
             return
@@ -577,35 +529,78 @@ class MainWindow(QMainWindow):
         self.chat.end_stream()
         self._after_answer(full, self.provider.last_routed_via)
 
+    # ============================================================ direct commands
+    def _run_quick(self, text: str, command) -> None:
+        if command.needs_pc and not self.chat.pc_toggle.isChecked():
+            self._local_reply(text, "Activez le bouton « Contrôle PC » et je m'en occupe.")
+            return
+        if not command.needs_pc:            # heure, date : réponse immédiate
+            self._local_reply(text, command.run(None)[1])
+            return
+        if command.confirm and not self._confirm_action(command.confirm):
+            self._local_reply(text, "Très bien, j'annule.")
+            return
+        if not self.pc.run_quick(command):
+            self._local_reply(text, "Une action est déjà en cours, un instant.")
+            return
+        self._pending_label = command.label
+        self.chat.set_busy(True)
+        self.bubble.start_thinking("Je m'en occupe…")
+        self._set_state("thinking", command.label)
+
+    def _on_quick_done(self, ok: bool, detail: str) -> None:
+        self.chat.set_busy(False)
+        self.memory.log_action(self._pending_label, "", ok, detail)
+        self.refresh_command_log()
+        self._local_reply(self._last_text, detail)
+
+    def _local_reply(self, question: str, reply: str) -> None:
+        """Réponse produite sur place (sans IA) : affichée, enregistrée et lue."""
+        self.assistant.record(question, reply, routed_via="local")
+        self.chat.add_assistant(reply)
+        self._after_answer(reply, "commande directe")
+
     def _after_answer(self, text: str, routed: str) -> None:
         self._set_state("idle", f"Réponse via : {routed}" if routed else "")
         self.refresh_providers()
         spoken_turn = self._turn_spoken
         self._turn_spoken = False
-        if spoken_turn:
+        if spoken_turn and self.bubble.isVisible():
             self.answer_card.set_answer(text)     # answer text stays readable while it is spoken
         wanted = self.settings.settings.voice_enabled or spoken_turn
         if wanted and not self._muted and self.voice_status.tts:
-            if spoken_turn:
+            if self.bubble.isVisible():
                 self.bubble.start_speaking()
-                self._set_state("idle", "JARVIS répond à voix haute…")
+            self._set_state("speaking", "")
             self._speak_async(text, then=lambda: self._finish_spoken(spoken_turn))
         else:
             self._maybe_continue()
 
     def _finish_spoken(self, spoken_turn: bool) -> None:
-        if spoken_turn:
-            self.bubble.stop_speaking()
+        self.bubble.stop_speaking()
+        self._set_state("idle", "")
         self._maybe_continue()
 
     def _on_chat_error(self, message: str) -> None:
         self.chat.end_stream()
         self.chat.add_system(f"Erreur : {message}")
-        if self._turn_spoken:
-            self.answer_card.set_answer(f"Erreur : {message}")
-        self._set_state("error", message[:140])
+        self._report_failure(f"Erreur : {message}",
+                             "Je n'arrive pas à joindre mon intelligence artificielle. "
+                             "Vérifiez les paramètres.")
         self.refresh_providers()
-        self._end_turn()
+
+    def _report_failure(self, written: str, spoken: str) -> None:
+        """Échec d'une demande : enregistré dans la transcription et annoncé à voix haute."""
+        if self._last_text:
+            self.assistant.record(self._last_text, written, role="system")
+        was_spoken, self._turn_spoken = self._turn_spoken, False
+        if was_spoken and self.bubble.isVisible():
+            self.answer_card.set_answer(written)
+        self._set_state("error", written[:90])
+        if was_spoken and not self._muted and self.voice_status.tts:
+            self._speak_async(spoken, then=self._end_turn)
+        else:
+            self._end_turn()
 
     def stop_stream(self) -> None:
         if self._stream_worker is not None:
@@ -613,10 +608,11 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Arrêt demandé.", 3000)
 
     def _set_state(self, state: str, detail: str) -> None:
-        self.reactor.set_state(state if state in ("idle", "thinking", "listening", "error") else "idle")
-        self.reactor_small.set_state(self.reactor.state)
-        self.state_label.setText(STATE_TEXT.get(state, "PRÊT"))
-        self.state_detail.setText(detail)
+        self.reactor.set_state(state)
+        self.reactor_small.set_state({"speaking": "listening"}.get(state, state))
+        if not detail and state == "idle":
+            detail = "Dites « Jarvis »" if self._wake_enabled else "Touchez le micro pour parler"
+        self.reactor.set_text(STATE_TEXT.get(state, "PRÊT"), detail)
 
     # ================================================================ PC control
     def _on_pc_toggle(self, checked: bool) -> None:
@@ -686,17 +682,20 @@ class MainWindow(QMainWindow):
         self.chat.set_busy(False)
         verdict = "Réussi" if report.success else "Non terminé"
         self.chat.add_assistant(f"[{verdict}] {report.summary}")
+        self.assistant.record(self._last_text, f"[{verdict}] {report.summary}", routed_via="Contrôle PC")
+        self.memory.log_action("Agent PC", "", report.success, report.summary)
+        self.refresh_command_log()
         self._after_answer(report.summary, "Contrôle du PC")
 
     def _on_pc_failed(self, message: str) -> None:
         self.chat.set_busy(False)
         self.chat.add_system(f"Contrôle du PC : {message}")
-        if self._turn_spoken:
-            self.answer_card.set_answer(f"Contrôle du PC : {message}")
-        self._set_state("error", message[:140])
-        self._end_turn()
+        self._report_failure(f"Contrôle du PC : {message}", "Je n'ai pas pu le faire.")
 
     def _on_pc_confirm(self, text: str, pending) -> None:
+        PcController.answer(pending, self._confirm_action(text))
+
+    def _confirm_action(self, text: str) -> bool:
         box = QMessageBox(QMessageBox.Icon.Question, "Confirmation requise",
                           f"JARVIS veut effectuer cette action :\n\n{text}\n\nAutoriser ?", parent=self)
         box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
@@ -705,7 +704,7 @@ class MainWindow(QMainWindow):
         allowed = box.exec() == QMessageBox.StandardButton.Yes
         self._confirm_box = None
         self.chat.add_system(("Action autorisée : " if allowed else "Action refusée : ") + text)
-        PcController.answer(pending, allowed)
+        return allowed
 
     def _on_pc_ask(self, question: str, pending) -> None:
         value, ok = QInputDialog.getText(self, "JARVIS demande une précision", question)
@@ -728,9 +727,17 @@ class MainWindow(QMainWindow):
                                  "Vérifiez la sortie audio de Windows et les voix installées.")
 
     def _speak_async(self, text: str, then=None) -> None:
+        def finished(error: str = "") -> None:
+            self._speaking = False
+            if error:
+                self._voice_error(error)
+            if then:
+                then()
+
+        self._speaking = True
         worker = FunctionWorker(self.tts.speak, text, parent=self)
-        worker.succeeded.connect(lambda _r: then() if then else None)
-        worker.failed.connect(lambda m: (self._voice_error(m), then() if then else None))
+        worker.succeeded.connect(lambda _r: finished())
+        worker.failed.connect(finished)
         self._track(worker)
         worker.start()
 
@@ -748,17 +755,32 @@ class MainWindow(QMainWindow):
             return
         if self._listening:
             return
+        if self._speaking:          # sinon le micro enregistrerait ma propre voix
+            self.statusBar().showMessage("Je finis de parler…", 3000)
+            self.tap.setChecked(False)
+            return
         if self._wake_running():
             self._stop_wake(then=self.listen_once)
             return
         self._listening = True
         self.tap.setChecked(True)
         self._set_state("listening", "Parlez maintenant…")
+        self._levels = []
+        if self.bubble.isVisible() or self.isMinimized():
+            self.bubble.show_listening("Je vous écoute…")
         worker = FunctionWorker(self._listen_job, parent=self)
         worker.succeeded.connect(self._on_speech)
         worker.failed.connect(self._on_speech_error)
         self._track(worker)
         worker.start()
+
+    def _on_mic_level(self, level: float) -> None:
+        if not self._listening:
+            return
+        self.reactor.set_level(level)
+        self.bubble.set_level(level)
+        self._levels = (self._levels + [level])[-48:]
+        self.entry_wave.set_samples(self._levels)
 
     def _listen_job(self):
         text = self.stt.listen_once()
@@ -877,6 +899,11 @@ class MainWindow(QMainWindow):
         self._voice_turn = True
         if command:
             self.send_message(command)
+        elif self.voice_status.tts and not self._muted:
+            # « Jarvis » seul : je réponds, puis j'écoute (une fois ma phrase finie)
+            self.bubble.start_speaking("Oui, Monsieur ?")
+            self._set_state("speaking", "Oui, Monsieur ?")
+            self._stop_wake(then=lambda: self._speak_async("Oui, Monsieur ?", then=self.listen_once))
         else:
             self.listen_once()
 
@@ -892,6 +919,8 @@ class MainWindow(QMainWindow):
     def _end_turn(self) -> None:
         """Called when an exchange is over: hide the bubble and listen for "Jarvis" again."""
         self.bubble.dismiss()
+        if self.reactor.state != "error":
+            self._set_state("idle", "")
         self._start_wake()
 
     def _on_wake_toggle(self, checked: bool) -> None:
@@ -930,19 +959,37 @@ class MainWindow(QMainWindow):
             self.cmd_log.addItem(item)
 
     def open_memory_dialog(self) -> None:
-        dialog = MemoryDialog(self.memory, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        if dialog.selected_id is None:
+        dialog = HistoryDialog(self.memory, self)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        if accepted and dialog.selected_id is None:
             self.new_conversation()
-        else:
-            self.chat.clear_view()
-            for m in self.assistant.load_conversation(dialog.selected_id):
-                if m["role"] == "user":
-                    self.chat.add_user(m["content"])
-                elif m["role"] == "assistant":
-                    self.chat.add_assistant(m["content"])
+        elif accepted:
+            self._show_conversation(dialog.selected_id)
             self.pages.setCurrentIndex(0)
+        ids = {c["id"] for c in self.memory.list_conversations(limit=10_000)}
+        if self.assistant.conversation_id not in ids:     # conversation courante supprimée
+            self.new_conversation()
+
+    def _restore_transcript(self) -> None:
+        """Au démarrage : reprendre la dernière transcription enregistrée."""
+        for conv in self.memory.list_conversations():
+            if self.memory.get_messages(conv["id"], limit=1):
+                self._show_conversation(conv["id"])
+                return
+        self.assistant.new_conversation()
+        self._set_state("idle", "")
+
+    def _show_conversation(self, conv_id: int) -> None:
+        self.chat.clear_view()
+        for m in self.assistant.load_conversation(conv_id)[-60:]:
+            stamp = m["created_at"][11:16]
+            if m["role"] == "user":
+                self.chat.add_user(m["content"], stamp)
+            elif m["role"] == "assistant":
+                self.chat.add_assistant(m["content"], stamp)
+            else:
+                self.chat.add_system(m["content"])
+        self._set_state("idle", "")
 
     def new_conversation(self) -> None:
         self.assistant.new_conversation()
@@ -1029,6 +1076,8 @@ class MainWindow(QMainWindow):
             self._wake.stop()
             self._wake.wait(6000)
         self.bubble.close()
+        self.answer_card.close()
+        self.pc.wait_quick()
         self.poller.stop()
         self.poller.wait(3000)
         for w in self._workers:

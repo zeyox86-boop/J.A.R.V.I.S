@@ -66,6 +66,26 @@ class _RunThread(QThread):
             self.failed.emit(str(exc) or exc.__class__.__name__)
 
 
+class _QuickThread(QThread):
+    """Exécute une commande directe (sans IA) hors du thread graphique."""
+
+    done = Signal(bool, str)
+
+    def __init__(self, controller: "PcController", command, estop) -> None:
+        super().__init__(controller)
+        self._command = command
+        self._estop = estop
+
+    def run(self) -> None:  # worker thread
+        try:
+            from pc_control.desktop import Desktop
+            ok, detail = self._command.run(Desktop(self._estop))
+        except Exception as exc:  # noqa: BLE001 - reported to the user, never hidden
+            log.warning("Quick command failed: %s", exc)
+            ok, detail = False, str(exc) or exc.__class__.__name__
+        self.done.emit(ok, detail)
+
+
 class PcController(QObject):
     """Objet Qt créé dans le thread graphique ; il pilote le moteur."""
 
@@ -74,6 +94,7 @@ class PcController(QObject):
     notify = Signal(str)                      # message court pour la barre d'état
     finished = Signal(object)                 # RunReport
     failed = Signal(str)
+    quick_finished = Signal(bool, str)
     status_changed = Signal(object)           # PcStatus ou None
 
     def __init__(self, settings_loader=None, parent=None) -> None:
@@ -83,6 +104,8 @@ class PcController(QObject):
         self._thread: _RunThread | None = None
         self._settings_loader = settings_loader
         self._lock = threading.Lock()
+        self._quick: _QuickThread | None = None
+        self._quick_estop = None
 
     # ------------------------------------------------------------ state
     @property
@@ -91,7 +114,7 @@ class PcController(QObject):
 
     @property
     def busy(self) -> bool:
-        return self._thread is not None and self._thread.isRunning()
+        return any(t is not None and t.isRunning() for t in (self._thread, self._quick))
 
     def ensure_runtime(self):
         """Crée le moteur une seule fois (appelé depuis le thread de travail)."""
@@ -122,6 +145,24 @@ class PcController(QObject):
         thread.start()
         return True
 
+    def run_quick(self, command) -> bool:
+        """Exécute une commande directe. Renvoie False si une action est déjà en cours."""
+        if self.busy:
+            return False
+        from pc_control.estop import EmergencyStop
+        estop = self._runtime.estop if self._runtime is not None else EmergencyStop()
+        estop.reset()
+        self._quick_estop = estop
+        thread = _QuickThread(self, command, estop)
+        thread.done.connect(self.quick_finished)
+        self._quick = thread
+        thread.start()
+        return True
+
+    def wait_quick(self, timeout_ms: int = 4000) -> None:
+        if self._quick is not None and self._quick.isRunning():
+            self._quick.wait(timeout_ms)
+
     def _on_thread_finished(self) -> None:
         self._thread = None
 
@@ -129,6 +170,8 @@ class PcController(QObject):
         """Arrêt immédiat : interrompt l'étape en cours et refuse toute confirmation en attente."""
         if self._runtime is not None:
             self._runtime.estop.trigger("Arrêt d'urgence demandé depuis JARVIS")
+        if self._quick_estop is not None:
+            self._quick_estop.trigger("Arrêt d'urgence demandé depuis JARVIS")
         self.notify.emit("Arrêt d'urgence demandé.")
 
     def shutdown(self) -> None:
