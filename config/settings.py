@@ -40,6 +40,7 @@ class AppSettings:
     voice_enabled: bool = True             # JARVIS speaks its answers (pyttsx3)
     voice_tts_rate: int = 175
     voice_tts_volume: float = 1.0
+    voice_name: str = ""                       # "" = automatic French voice; or part of a voice name
     voice_stt_timeout_s: int = 6
     voice_wake_word: str = "jarvis"
     memory_context_messages: int = 12

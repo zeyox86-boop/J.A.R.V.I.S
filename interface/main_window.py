@@ -138,7 +138,8 @@ class MainWindow(QMainWindow):
         self.assistant.new_conversation()
 
         self.voice_status = availability()
-        self.tts = TextToSpeech(settings.settings.voice_tts_rate, settings.settings.voice_tts_volume)
+        self.tts = TextToSpeech(settings.settings.voice_tts_rate, settings.settings.voice_tts_volume,
+                                settings.settings.voice_name)
         self.stt = SpeechToText(settings.settings.voice_stt_timeout_s,
                                 language=settings.settings.language)
         self.monitor = SystemMonitor()
@@ -488,6 +489,7 @@ class MainWindow(QMainWindow):
     def _on_settings_saved(self) -> None:
         s = self.settings.settings
         self.tts.rate = s.voice_tts_rate
+        self.tts.voice_name = s.voice_name
         self.stt.language = s.language
         self.assistant.context_messages = s.memory_context_messages
         self.reactor.set_animated(s.reactor_animation)

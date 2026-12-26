@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import array
 import math
+import re
 import threading
 from dataclasses import dataclass
 
@@ -99,13 +100,53 @@ def audio_levels(raw: bytes, sample_width: int = 2, bars: int = 48) -> list[floa
     return [r / peak for r in rms]
 
 
+# Windows ships these French SAPI5 voices; they are preferred when present.
+FRENCH_VOICE_HINTS = ("hortense", "julie", "paul", "fr-fr", "fr_fr", "french", "français", "francais")
+
+
+def pick_voice(voices: list, preferred: str = "") -> tuple[str | None, str]:
+    """
+    Choose the voice id to speak with, from pyttsx3 voice objects.
+    Returns (voice_id or None, explanation shown to the user).
+    An explicit ``preferred`` name (substring, case-insensitive) wins if installed.
+    """
+    entries = []
+    for v in voices:
+        vid = getattr(v, "id", "") or ""
+        name = getattr(v, "name", "") or ""
+        langs = " ".join(str(x) for x in (getattr(v, "languages", []) or []))
+        entries.append((vid, name, f"{name} {vid} {langs}".lower()))
+    if preferred.strip():
+        for vid, name, blob in entries:
+            if preferred.strip().lower() in blob:
+                return vid, f"Voix : {name}"
+    for hint in FRENCH_VOICE_HINTS:
+        # whole words only, so "Paul" does not match "Paulina" (Spanish)
+        pattern = re.compile(r"(?<!\w)" + re.escape(hint) + r"(?!\w)")
+        for vid, name, blob in entries:
+            if pattern.search(blob):
+                return vid, f"Voix française : {name}"
+    return None, "Aucune voix française installée : voix par défaut de Windows utilisée."
+
+
 class TextToSpeech:
     """pyttsx3 engines must be created and used on one thread: a lock serialises calls."""
 
-    def __init__(self, rate: int = 175, volume: float = 1.0) -> None:
+    def __init__(self, rate: int = 175, volume: float = 1.0, voice_name: str = "") -> None:
         self.rate = rate
         self.volume = volume
+        self.voice_name = voice_name
+        self.voice_info = ""          # which voice is used, for the interface
         self._lock = threading.Lock()
+
+    def _configure(self, engine) -> None:
+        voices = engine.getProperty("voices")
+        vid, info = pick_voice(list(voices), self.voice_name)
+        self.voice_info = info
+        if vid:
+            engine.setProperty("voice", vid)
+        engine.setProperty("rate", self.rate)
+        engine.setProperty("volume", self.volume)
 
     def speak(self, text: str) -> None:
         if not text.strip():
@@ -115,8 +156,7 @@ class TextToSpeech:
         with self._lock:
             engine = pyttsx3.init()
             try:
-                engine.setProperty("rate", self.rate)
-                engine.setProperty("volume", self.volume)
+                self._configure(engine)
                 engine.say(text)
                 engine.runAndWait()
             finally:
