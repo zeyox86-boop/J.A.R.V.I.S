@@ -5,6 +5,9 @@ on:
   push:
     branches: [main, master]
 
+permissions:
+  contents: write   # needed to publish the GitHub Release
+
 jobs:
   build:
     runs-on: windows-latest
@@ -50,3 +53,19 @@ jobs:
           path: |
             dist/JARVIS/**
             release/JARVIS_Setup_*.exe
+
+      - name: Publish GitHub Release (only when every step above succeeded)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $setup = Get-ChildItem "release" -Filter "JARVIS_Setup_*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $exe = "dist\JARVIS\JARVIS.exe"
+          if (-not (Test-Path $exe)) { Write-Error "JARVIS.exe absent : aucune Release publiee."; exit 1 }
+          if (-not $setup) { Write-Error "Installateur absent : aucune Release publiee."; exit 1 }
+          $tag = "v5.0.${{ github.run_number }}"
+          $portable = "JARVIS_AI_V5_portable_$tag.zip"
+          Compress-Archive -Path "dist\JARVIS\*" -DestinationPath $portable -Force
+          $notes = "J.A.R.V.I.S. AI V5.0 - build automatique ${{ github.sha }}.`n`n- JARVIS_Setup_V5.0.exe : installateur Windows`n- $portable : version portable (JARVIS.exe)"
+          gh release create $tag $setup.FullName $portable --title "JARVIS AI V5.0 ($tag)" --notes $notes --target ${{ github.sha }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
