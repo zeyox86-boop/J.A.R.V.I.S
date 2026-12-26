@@ -49,11 +49,13 @@ def test_main_window_builds_offscreen(tmp_path, monkeypatch):
     from actions.registry import ActionManager
     from interface.main_window import MainWindow
     settings = SettingsManager(tmp_path / "s.json")
+    settings.update(auto_detect_local=False)  # no network probes during the test
     mem = MemoryStore(tmp_path / "m.db")
     secrets = SecretStore()
     secrets.backend = "none"
     win = MainWindow(settings, secrets, mem, ActionManager(memory=mem), "prompt")
     assert win.windowTitle().startswith("J.A.R.V.I.S.")
-    assert win.tabs.count() == 4
+    assert win.pages.count() == 2          # HUD page + settings page
+    assert win.settings_page.combo_provider.count() == 12
     win.close()
     mem.close()

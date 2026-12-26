@@ -48,6 +48,14 @@ class AppSettings:
     start_maximized: bool = False
     reactor_animation: bool = True
     log_level: str = "INFO"
+    # Multi-provider routing
+    active_provider: str = "auto"              # "auto" or a provider id from the registry
+    provider_fallback: bool = True             # try other usable providers on failure
+    provider_models: dict = field(default_factory=dict)      # id -> model (empty = first listed)
+    provider_base_urls: dict = field(default_factory=dict)   # id -> custom base URL
+    auto_detect_local: bool = True             # probe FreeLLMAPI / Ollama at startup
+    continuous_listening: bool = False         # HUD: listen again after each answer
+    muted: bool = False                        # HUD: no speech output
     extra: dict = field(default_factory=dict)
 
 

@@ -1,20 +1,16 @@
 """
-J.A.R.V.I.S. AI - Secure credential storage
-===========================================
+J.A.R.V.I.S. AI - Secure credential storage (one slot per provider)
+===================================================================
 
-Backends (chosen automatically, in this order):
+Sources, checked in this order for a provider id (e.g. "groq", "freellmapi"):
 
-1. Windows Credential Manager (``advapi32`` CredWriteW / CredReadW / CredDeleteW)
-   - Native, per-user, encrypted by Windows. Preferred on Windows.
-2. Windows DPAPI (``crypt32`` CryptProtectData / CryptUnprotectData)
-   - Used to encrypt a blob stored under %LOCALAPPDATA%/JARVIS_AI/config.
-   - Fallback when Credential Manager is unavailable.
-3. Environment variable ``JARVIS_FREELLMAPI_KEY`` (read-only, never written).
+1. Environment variables declared in ai/providers/registry.py (read-only, never written)
+2. Windows Credential Manager (CredWriteW / CredReadW), target "JARVIS_AI_V5/<id>"
+3. Windows DPAPI fallback (CryptProtectData), file "<id>.dpapi" in the user config dir
 
-On non-Windows systems (developer machines / CI) no OS vault is guaranteed.
-In that case ``store_secret`` raises SecurityError instead of writing plaintext.
-
-The secret value is NEVER written to logs, settings or the database.
+On non-Windows systems no OS vault is guaranteed: storing a key raises
+SecurityError instead of writing plaintext. Keys are never logged and only
+shown masked in the UI.
 """
 from __future__ import annotations
 
@@ -25,17 +21,22 @@ import sys
 from ctypes import wintypes
 from pathlib import Path
 
+from ai.providers.registry import env_vars_for
 from config import paths
 from core.exceptions import SecurityError
 from core.logger import get_logger
 
 log = get_logger("security")
 
-SERVICE_TARGET = "JARVIS_AI_V5/freellmapi"
-ENV_VAR = "JARVIS_FREELLMAPI_KEY"
-DPAPI_FILE = "freellmapi.dpapi"
-
+SERVICE_PREFIX = "JARVIS_AI_V5"
 IS_WINDOWS = sys.platform.startswith("win")
+
+
+def target_for(provider_id: str) -> str:
+    return f"{SERVICE_PREFIX}/{provider_id}"
+
+
+SERVICE_TARGET = target_for("freellmapi")  # kept for backwards compatibility
 
 
 # ---------------------------------------------------------------------------
@@ -75,7 +76,7 @@ def _cred_write(target: str, secret: str) -> None:
     cred.Persist = CRED_PERSIST_LOCAL_MACHINE
     cred.UserName = "JARVIS_AI_V5"
     if not advapi.CredWriteW(ctypes.byref(cred), 0):
-        raise SecurityError(f"CredWriteW failed (WinError {ctypes.get_last_error()})")
+        raise SecurityError(f"CredWriteW a échoué (WinError {ctypes.get_last_error()})")
 
 
 def _cred_read(target: str) -> str | None:
@@ -84,7 +85,7 @@ def _cred_read(target: str) -> str | None:
     if not advapi.CredReadW(target, CRED_TYPE_GENERIC, 0, ctypes.byref(pcred)):
         if ctypes.get_last_error() == ERROR_NOT_FOUND:
             return None
-        raise SecurityError(f"CredReadW failed (WinError {ctypes.get_last_error()})")
+        raise SecurityError(f"CredReadW a échoué (WinError {ctypes.get_last_error()})")
     try:
         cred = pcred.contents
         data = ctypes.string_at(cred.CredentialBlob, cred.CredentialBlobSize)
@@ -116,7 +117,7 @@ def _dpapi_protect(data: bytes) -> bytes:
     ok = crypt32.CryptProtectData(ctypes.byref(blob_in), "JARVIS_AI_V5", None, None, None,
                                   0x01, ctypes.byref(blob_out))  # CRYPTPROTECT_UI_FORBIDDEN
     if not ok:
-        raise SecurityError(f"CryptProtectData failed (WinError {ctypes.get_last_error()})")
+        raise SecurityError(f"CryptProtectData a échoué (WinError {ctypes.get_last_error()})")
     try:
         return ctypes.string_at(blob_out.pbData, blob_out.cbData)
     finally:
@@ -132,31 +133,25 @@ def _dpapi_unprotect(data: bytes) -> bytes:
     ok = crypt32.CryptUnprotectData(ctypes.byref(blob_in), None, None, None, None,
                                     0x01, ctypes.byref(blob_out))
     if not ok:
-        raise SecurityError(f"CryptUnprotectData failed (WinError {ctypes.get_last_error()})")
+        raise SecurityError(f"CryptUnprotectData a échoué (WinError {ctypes.get_last_error()})")
     try:
         return ctypes.string_at(blob_out.pbData, blob_out.cbData)
     finally:
         kernel32.LocalFree(blob_out.pbData)
 
 
-def _dpapi_path() -> Path:
-    return paths.get_config_dir() / DPAPI_FILE
+def _dpapi_path(provider_id: str) -> Path:
+    return paths.get_config_dir() / f"{provider_id}.dpapi"
 
 
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 class SecretStore:
-    """Facade over the available secure backends."""
+    """Facade over the available secure backends, one slot per provider."""
 
     def __init__(self) -> None:
-        self.backend = self._detect_backend()
-
-    @staticmethod
-    def _detect_backend() -> str:
-        if IS_WINDOWS:
-            return "windows-credential-manager"
-        return "none"
+        self.backend = "windows-credential-manager" if IS_WINDOWS else "none"
 
     def describe_backend(self) -> str:
         labels = {
@@ -165,59 +160,69 @@ class SecretStore:
         }
         return labels.get(self.backend, self.backend)
 
-    def has_secret(self) -> bool:
-        return self.get_secret() is not None
-
-    def get_secret(self) -> str | None:
-        env_value = os.environ.get(ENV_VAR, "").strip()
-        if env_value:
-            return env_value
+    def _lookup(self, provider_id: str) -> tuple[str | None, str]:
+        """Return (secret, human-readable source). The secret is never logged."""
+        for var in env_vars_for(provider_id):
+            value = os.environ.get(var, "").strip()
+            if value:
+                return value, f"variable {var}"
         if self.backend == "windows-credential-manager":
             try:
-                value = _cred_read(SERVICE_TARGET)
+                value = _cred_read(target_for(provider_id))
                 if value:
-                    return value
+                    return value, "Gestionnaire d'identifiants Windows"
             except SecurityError as exc:
-                log.warning("Credential Manager read failed: %s", exc)
-            path = _dpapi_path()
+                log.warning("Credential Manager read failed for %s: %s", provider_id, exc)
+            path = _dpapi_path(provider_id)
             if path.exists():
                 try:
                     raw = base64.b64decode(path.read_text(encoding="ascii"))
-                    return _dpapi_unprotect(raw).decode("utf-8")
+                    return _dpapi_unprotect(raw).decode("utf-8"), "DPAPI (fichier chiffré)"
                 except (SecurityError, ValueError, OSError) as exc:
-                    log.warning("DPAPI fallback read failed: %s", exc)
-        return None
+                    log.warning("DPAPI fallback read failed for %s: %s", provider_id, exc)
+        return None, ""
 
-    def store_secret(self, value: str) -> None:
+    def get_secret(self, provider_id: str = "freellmapi") -> str | None:
+        return self._lookup(provider_id)[0]
+
+    def key_source(self, provider_id: str = "freellmapi") -> str:
+        return self._lookup(provider_id)[1]
+
+    def has_secret(self, provider_id: str = "freellmapi") -> bool:
+        return self.get_secret(provider_id) is not None
+
+    def store_secret(self, value: str, provider_id: str = "freellmapi") -> None:
         value = (value or "").strip()
         if not value:
             raise SecurityError("La clé API ne peut pas être vide.")
         if self.backend == "windows-credential-manager":
             try:
-                _cred_write(SERVICE_TARGET, value)
-                log.info("API key stored in Windows Credential Manager.")
+                _cred_write(target_for(provider_id), value)
+                log.info("API key for %s stored in Windows Credential Manager.", provider_id)
                 return
             except SecurityError as exc:
-                log.warning("Credential Manager write failed, using DPAPI: %s", exc)
+                log.warning("Credential Manager write failed for %s, using DPAPI: %s",
+                            provider_id, exc)
             blob = _dpapi_protect(value.encode("utf-8"))
-            _dpapi_path().write_text(base64.b64encode(blob).decode("ascii"), encoding="ascii")
-            log.info("API key stored with DPAPI.")
+            _dpapi_path(provider_id).write_text(base64.b64encode(blob).decode("ascii"),
+                                                encoding="ascii")
+            log.info("API key for %s stored with DPAPI.", provider_id)
             return
         raise SecurityError(
-            "Aucun coffre sécurisé n'est disponible sur ce système. "
-            f"Définissez la variable d'environnement {ENV_VAR} (non persistée par JARVIS)."
-        )
+            "Aucun coffre sécurisé n'est disponible sur ce système. Sur Windows, la clé est "
+            "enregistrée dans le Gestionnaire d'identifiants ; sinon utilisez la variable "
+            f"d'environnement correspondante ({', '.join(env_vars_for(provider_id)) or 'aucune'}).")
 
-    def delete_secret(self) -> None:
+    def delete_secret(self, provider_id: str = "freellmapi") -> None:
         if self.backend == "windows-credential-manager":
             try:
-                _cred_delete(SERVICE_TARGET)
+                _cred_delete(target_for(provider_id))
             except Exception as exc:  # noqa: BLE001
-                log.warning("Credential delete failed: %s", exc)
-            path = _dpapi_path()
+                log.warning("Credential delete failed for %s: %s", provider_id, exc)
+            path = _dpapi_path(provider_id)
             if path.exists():
                 path.unlink()
-        log.info("Stored API key removed.")
+        log.info("Stored API key for %s removed.", provider_id)
 
     @staticmethod
     def mask(value: str | None) -> str:

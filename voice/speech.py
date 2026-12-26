@@ -2,15 +2,20 @@
 J.A.R.V.I.S. AI - Voice input / output
 ======================================
 
-* Speech synthesis : pyttsx3 (uses the Windows SAPI5 voices installed on the PC)
+* Speech synthesis : pyttsx3 (Windows SAPI5 voices installed on the PC)
 * Speech recognition: SpeechRecognition with the Google Web Speech engine
-                      (requires network) or the offline Vosk engine when present
+  (requires network)
 
-Both libraries are optional imports. If one is missing, ``availability()``
-reports it truthfully and the UI disables the matching control.
+Both libraries are optional. ``availability()`` reports them truthfully and the
+UI disables the matching controls when they are missing.
+
+After each capture, ``SpeechToText.last_levels`` holds the real loudness profile
+of the recorded audio (RMS per segment, normalised), used by the HUD waveform.
 """
 from __future__ import annotations
 
+import array
+import math
 import threading
 from dataclasses import dataclass
 
@@ -45,13 +50,46 @@ def availability() -> VoiceAvailability:
         tts=tts_ok,
         stt=stt_ok,
         tts_reason="pyttsx3 disponible" if tts_ok else "pyttsx3 non installé",
-        stt_reason="SpeechRecognition disponible" if stt_ok
-        else "SpeechRecognition non installé",
+        stt_reason="SpeechRecognition disponible" if stt_ok else "SpeechRecognition non installé",
     )
 
 
+def audio_levels(raw: bytes, sample_width: int = 2, bars: int = 48) -> list[float]:
+    """
+    Loudness profile of little-endian PCM audio: RMS of each of ``bars`` segments,
+    divided by the loudest segment so the values lie in [0, 1].
+    Returns [] when there is no usable audio.
+    """
+    if not raw or bars <= 0:
+        return []
+    if sample_width == 1:
+        values = [(b - 128) / 128.0 for b in raw]
+    elif sample_width in (2, 4):
+        typecode = {2: "h", 4: "i"}[sample_width]
+        arr = array.array(typecode)
+        arr.frombytes(raw[: len(raw) // sample_width * sample_width])
+        scale = float(2 ** (8 * sample_width - 1))
+        values = [v / scale for v in arr]
+    else:
+        return []
+    if not values:
+        return []
+    chunk = max(1, len(values) // bars)
+    rms: list[float] = []
+    for i in range(bars):
+        seg = values[i * chunk:(i + 1) * chunk]
+        if not seg:
+            rms.append(0.0)
+            continue
+        rms.append(math.sqrt(sum(v * v for v in seg) / len(seg)))
+    peak = max(rms)
+    if peak <= 0:
+        return [0.0] * bars
+    return [r / peak for r in rms]
+
+
 class TextToSpeech:
-    """Thread-safe wrapper: pyttsx3 engines must run on the thread that created them."""
+    """pyttsx3 engines must be created and used on one thread: a lock serialises calls."""
 
     def __init__(self, rate: int = 175, volume: float = 1.0) -> None:
         self.rate = rate
@@ -89,12 +127,14 @@ class SpeechToText:
         self.timeout_s = timeout_s
         self.phrase_limit_s = phrase_limit_s
         self.language = language
+        self.last_levels: list[float] = []
 
     def listen_once(self) -> str:
         """Record one utterance from the default microphone and transcribe it."""
         if sr is None:
             raise VoiceError("SpeechRecognition n'est pas installé : reconnaissance vocale indisponible.")
         recognizer = sr.Recognizer()
+        self.last_levels = []
         try:
             with sr.Microphone() as source:
                 recognizer.adjust_for_ambient_noise(source, duration=0.5)
@@ -104,6 +144,7 @@ class SpeechToText:
             raise VoiceError(f"Microphone inaccessible : {exc}") from exc
         except sr.WaitTimeoutError as exc:
             raise VoiceError("Aucune parole détectée.") from exc
+        self.last_levels = audio_levels(audio.get_raw_data(), audio.sample_width)
         try:
             text = recognizer.recognize_google(audio, language=self.language)
         except sr.UnknownValueError as exc:

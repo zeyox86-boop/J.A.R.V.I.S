@@ -32,6 +32,9 @@ class SystemSnapshot:
     uptime_s: float | None
     network_online: bool | None
     timestamp: float
+    battery_percent: float | None = None
+    battery_plugged: bool | None = None
+    process_count: int | None = None
 
 
 class _MEMORYSTATUSEX(ctypes.Structure):
@@ -138,6 +141,26 @@ def network_online(timeout: float = 1.5) -> bool | None:
         return False
 
 
+def _battery_and_processes() -> tuple[float | None, bool | None, int | None]:
+    """Battery and process count from psutil. None when unavailable (never estimated)."""
+    try:
+        import psutil  # optional at runtime, listed in requirements
+    except ImportError:
+        return None, None, None
+    battery, plugged = None, None
+    try:
+        info = psutil.sensors_battery()
+        if info is not None:
+            battery, plugged = float(info.percent), bool(info.power_plugged)
+    except (OSError, AttributeError, NotImplementedError):
+        pass
+    try:
+        procs = len(psutil.pids())
+    except OSError:
+        procs = None
+    return battery, plugged, procs
+
+
 class SystemMonitor:
     def __init__(self, disk_path: str | None = None) -> None:
         self.cpu = CpuSampler()
@@ -152,7 +175,11 @@ class SystemMonitor:
             disk = (usage.used / usage.total * 100, usage.free / 1024**3)
         except OSError:
             disk = None
+        battery, plugged, procs = _battery_and_processes()
         return SystemSnapshot(
+            battery_percent=battery,
+            battery_plugged=plugged,
+            process_count=procs,
             cpu_percent=self.cpu.sample(),
             ram_percent=ram[0] if ram else None,
             ram_used_gb=ram[1] if ram else None,
