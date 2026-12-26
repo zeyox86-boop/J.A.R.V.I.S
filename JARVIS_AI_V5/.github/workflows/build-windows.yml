@@ -1,0 +1,73 @@
+name: Build JARVIS AI V5.0 (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths-ignore:
+      - "JARVIS_AGENT/**"   # the agent has its own project; no JARVIS build for its changes
+
+permissions:
+  contents: write   # needed to publish the GitHub Release
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run tests
+        run: python -m pytest -q
+
+      - name: Build JARVIS.exe with PyInstaller
+        run: python -m PyInstaller --noconfirm --clean JARVIS.spec
+
+      - name: Verify executable exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist\JARVIS\JARVIS.exe")) { Write-Error "JARVIS.exe absent"; exit 1 }
+          Get-Item "dist\JARVIS\JARVIS.exe" | Format-List Name, Length
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "${env:ProgramFiles}\Inno Setup 6\ISCC.exe" }
+          & $iscc "INSTALLER.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JARVIS_AI_V5_Windows
+          path: |
+            dist/JARVIS/**
+            release/JARVIS_Setup_*.exe
+
+      - name: Publish GitHub Release (only when every step above succeeded)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $setup = Get-ChildItem "release" -Filter "JARVIS_Setup_*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $exe = "dist\JARVIS\JARVIS.exe"
+          if (-not (Test-Path $exe)) { Write-Error "JARVIS.exe absent : aucune Release publiee."; exit 1 }
+          if (-not $setup) { Write-Error "Installateur absent : aucune Release publiee."; exit 1 }
+          $tag = "v5.0.${{ github.run_number }}"
+          $portable = "JARVIS_AI_V5_portable_$tag.zip"
+          Compress-Archive -Path "dist\JARVIS\*" -DestinationPath $portable -Force
+          $notes = "J.A.R.V.I.S. AI V5.0 - build automatique ${{ github.sha }}.`n`n- JARVIS_Setup_V5.0.exe : installateur Windows`n- $portable : version portable (JARVIS.exe)"
+          gh release create $tag $setup.FullName $portable --title "JARVIS AI V5.0 ($tag)" --notes $notes --target ${{ github.sha }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
