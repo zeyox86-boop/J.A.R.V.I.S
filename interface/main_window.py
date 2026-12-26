@@ -29,6 +29,7 @@ from config.settings import SettingsManager
 from core.logger import get_logger
 from core.system_monitor import SystemMonitor, format_value
 from interface.components.arc_reactor import ArcReactorWidget
+from interface.bubble import BubbleWindow
 from interface.components.chat_widget import ChatWidget
 from interface.hud import Chip, Panel, RingGauge, TapButton, Waveform
 from interface.pages.settings_page import SettingsPage
@@ -37,6 +38,7 @@ from interface.workers import ChatStreamWorker, FunctionWorker, PollingWorker
 from memory.database import MemoryStore
 from security.secrets import SecretStore
 from voice.speech import SpeechToText, TextToSpeech, availability
+from voice.wake_word import WakeWordListener
 
 log = get_logger("ui.main")
 
@@ -120,6 +122,10 @@ class MainWindow(QMainWindow):
         self._listening = False
         self._continuous = settings.settings.continuous_listening
         self._muted = settings.settings.muted
+        self._wake: WakeWordListener | None = None
+        self._wake_enabled = settings.settings.wake_word_enabled
+        self._pending_after_wake = None
+        self.bubble = BubbleWindow()
 
         self.setWindowTitle("J.A.R.V.I.S. AI V5.0 — Stark Industries Edition")
         self.resize(1480, 900)
@@ -148,6 +154,7 @@ class MainWindow(QMainWindow):
 
         if settings.settings.auto_detect_local:
             QTimer.singleShot(300, self.detect_providers)
+        QTimer.singleShot(800, self._start_wake)
 
     # ================================================================ layout
     def _build_ui(self) -> None:
@@ -300,9 +307,17 @@ class MainWindow(QMainWindow):
         self.tog_voice.setCheckable(True)
         self.tog_voice.setChecked(self.settings.settings.voice_enabled)
         self.tog_voice.toggled.connect(self._on_voice_toggle)
-        for b in (self.tog_mute, self.tog_continuous, self.tog_voice):
+        self.tog_wake = QPushButton("Mot-clé « Jarvis »")
+        self.tog_wake.setCheckable(True)
+        self.tog_wake.setChecked(self._wake_enabled)
+        self.tog_wake.toggled.connect(self._on_wake_toggle)
+        for b in (self.tog_mute, self.tog_voice):
             toggles.addWidget(b)
         comm.add_layout(toggles)
+        toggles2 = QHBoxLayout()
+        for b in (self.tog_continuous, self.tog_wake):
+            toggles2.addWidget(b)
+        comm.add_layout(toggles2)
         self.reco_label = QLabel()
         self.reco_label.setProperty("role", "dim")
         self.tts_label = QLabel()
@@ -492,7 +507,11 @@ class MainWindow(QMainWindow):
 
     # ================================================================ chat
     def send_message(self, text: str) -> None:
+        if self._wake_running():
+            self._stop_wake(then=lambda: self.send_message(text))
+            return
         self.chat.add_user(text)
+        self.bubble.set_text("Je réfléchis…")
         if not self.settings.settings.api_stream:
             self._send_blocking(text)
             return
@@ -537,6 +556,7 @@ class MainWindow(QMainWindow):
         self.chat.add_system(f"Erreur : {message}")
         self._set_state("error", message[:140])
         self.refresh_providers()
+        self._end_turn()
 
     def stop_stream(self) -> None:
         if self._stream_worker is not None:
@@ -572,6 +592,9 @@ class MainWindow(QMainWindow):
             return
         if self._listening:
             return
+        if self._wake_running():
+            self._stop_wake(then=self.listen_once)
+            return
         self._listening = True
         self.tap.setChecked(True)
         self._set_state("listening", "Parlez maintenant…")
@@ -604,6 +627,8 @@ class MainWindow(QMainWindow):
             self.tog_continuous.setChecked(False)
         elif retry:
             self._maybe_continue()
+        else:
+            self._end_turn()
 
     def _show_capture(self, levels: list[float]) -> None:
         self.entry_wave.set_samples(levels)
@@ -618,6 +643,8 @@ class MainWindow(QMainWindow):
     def _maybe_continue(self) -> None:
         if self._continuous and not self._listening:
             self.listen_once()
+        else:
+            self._end_turn()
 
     def _on_mute(self, checked: bool) -> None:
         self._muted = checked
@@ -629,6 +656,66 @@ class MainWindow(QMainWindow):
         self.settings.update(continuous_listening=checked)
         if checked and not self._listening:
             self.listen_once()
+
+    # ================================================================ wake word
+    def _wake_running(self) -> bool:
+        return self._wake is not None and self._wake.isRunning()
+
+    def _start_wake(self) -> None:
+        if not self._wake_enabled or not self.voice_status.stt or self._listening:
+            return
+        if self._wake_running() or self._continuous:
+            return
+        self._wake = WakeWordListener(self.settings.settings.language, parent=self)
+        self._wake.detected.connect(self._on_wake_word)
+        self._wake.status.connect(lambda m: self.statusBar().showMessage(m, 4000))
+        self._wake.failed.connect(self._on_wake_failed)
+        self._wake.start()
+
+    def _stop_wake(self, then=None) -> None:
+        """Ask the listener to stop; ``then`` runs on the GUI thread once it has."""
+        if not self._wake_running():
+            if then:
+                then()
+            return
+        self._pending_after_wake = then
+        self._wake.stop()
+        QTimer.singleShot(100, self._poll_wake_stopped)
+
+    def _poll_wake_stopped(self) -> None:
+        if self._wake_running():
+            QTimer.singleShot(100, self._poll_wake_stopped)
+            return
+        then, self._pending_after_wake = self._pending_after_wake, None
+        if then:
+            then()
+
+    def _on_wake_word(self, command: str) -> None:
+        self.bubble.show_listening("Je vous écoute…")
+        if command:
+            self.send_message(command)
+        else:
+            self.listen_once()
+
+    def _on_wake_failed(self, message: str) -> None:
+        self.chat.add_system(message)
+        self.statusBar().showMessage(message, 6000)
+
+    def _end_turn(self) -> None:
+        """Called when an exchange is over: hide the bubble and listen for "Jarvis" again."""
+        self.bubble.dismiss()
+        self._start_wake()
+
+    def _on_wake_toggle(self, checked: bool) -> None:
+        self._wake_enabled = checked
+        self.settings.update(wake_word_enabled=checked)
+        if checked:
+            self._start_wake()
+        else:
+            self._stop_wake()
+            self.bubble.dismiss()
+        self.statusBar().showMessage(
+            "Mot-clé « Jarvis » activé." if checked else "Mot-clé « Jarvis » désactivé.", 3000)
 
     def _on_voice_toggle(self, checked: bool) -> None:
         self.settings.update(voice_enabled=checked)
@@ -723,6 +810,10 @@ class MainWindow(QMainWindow):
         self._workers.append(worker)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if self._wake_running():
+            self._wake.stop()
+            self._wake.wait(6000)
+        self.bubble.close()
         self.poller.stop()
         self.poller.wait(3000)
         for w in self._workers:

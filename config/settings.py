@@ -56,6 +56,7 @@ class AppSettings:
     auto_detect_local: bool = True             # probe FreeLLMAPI / Ollama at startup
     continuous_listening: bool = False         # HUD: listen again after each answer
     muted: bool = False                        # HUD: no speech output
+    wake_word_enabled: bool = True             # say "Jarvis" to open the bubble and talk
     extra: dict = field(default_factory=dict)
 
 
