@@ -12,7 +12,7 @@ from html import escape
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLineEdit, QPushButton, QTextEdit, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QLineEdit, QPushButton, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from interface.theme import ARC_BLUE, ARC_GOLD, TEXT
@@ -46,16 +46,43 @@ class ChatWidget(QWidget):
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.stop_requested.emit)
 
+        # Contrôle du PC : off by default; emergency stop is always enabled.
+        self.pc_toggle = QPushButton("Contrôle PC")
+        self.pc_toggle.setCheckable(True)
+        self.pc_toggle.setChecked(False)
+        self.pc_toggle.setToolTip("Quand activé, les messages sont exécutés sur ce PC (souris, clavier, fenêtres). "
+                                  "Chaque action sensible demande une confirmation.")
+        self.estop_btn = QPushButton("ARRÊT D'URGENCE")
+        self.estop_btn.setProperty("role", "danger")
+        self.estop_btn.setToolTip("Interrompt immédiatement le contrôle du PC (raccourci : Ctrl+Alt+X)")
+        self.pc_hint = QLabel("Contrôle du PC désactivé : les messages restent dans le chat.")
+        self.pc_hint.setProperty("role", "dim")
+        self.pc_hint.setWordWrap(True)
+        self.pc_toggle.toggled.connect(self._on_pc_toggle_hint)
+
+        # Three rows so the text field keeps full width in narrow columns.
         row = QHBoxLayout()
-        row.addWidget(self.input, 1)
         row.addWidget(self.send_btn)
         row.addWidget(self.voice_btn)
         row.addWidget(self.stop_btn)
+        row.addStretch(1)
+
+        pc_row = QHBoxLayout()
+        pc_row.addWidget(self.pc_toggle)
+        pc_row.addWidget(self.estop_btn)
+        pc_row.addStretch(1)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.addWidget(self.view, 1)
+        layout.addWidget(self.input)
         layout.addLayout(row)
+        layout.addLayout(pc_row)
+        layout.addWidget(self.pc_hint)
+
+    def _on_pc_toggle_hint(self, checked: bool) -> None:
+        self.pc_hint.setText("Contrôle du PC activé : vos messages agissent sur ce PC."
+                             if checked else "Contrôle du PC désactivé : les messages restent dans le chat.")
 
     # ------------------------------------------------------------------
     def _on_send(self) -> None:

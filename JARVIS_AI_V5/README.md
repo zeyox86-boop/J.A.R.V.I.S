@@ -78,3 +78,16 @@ Aucun exécutable n'est fourni dans ce ZIP tant que cette compilation n'a pas é
 * Le lancement de programmes et la synthèse vocale ne fonctionnent que sous Windows.
 * La reconnaissance vocale Google nécessite une connexion Internet.
 * Si `pyttsx3` ou `SpeechRecognition` n'est pas installé, les contrôles vocaux sont désactivés et l'interface l'indique.
+
+## Contrôle du PC (désactivé par défaut)
+
+JARVIS peut agir sur ce PC (souris, clavier, fenêtres, ouverture et fermeture d'applications, fichiers) **uniquement quand vous l'activez**.
+
+1. Installez Ollama depuis https://ollama.com/download, puis ouvrez une invite de commandes et lancez : `ollama pull qwen2.5:7b`
+2. Dans JARVIS, cliquez sur **Contrôle PC** (le chat indique alors « activé »), puis acceptez le consentement.
+3. Tapez ou dictez votre instruction, par exemple : « ouvre le Bloc-notes et écris bonjour ».
+4. Chaque action sensible (envoi de message, suppression, fermeture de fenêtre) affiche une fenêtre de confirmation.
+
+**Arrêt d'urgence** : bouton **ARRÊT D'URGENCE** ou raccourci **Ctrl+Alt+X**. Il interrompt l'action en cours et refuse les confirmations en attente.
+
+Limites : les mots de passe ne sont jamais saisis ni lus ; les terminaux et gestionnaires de mots de passe sont bloqués ; Win+R, Win+X, Ctrl+Alt+Suppr et Ctrl+Maj+Échap sont refusés. Le module est dans `pc_control/` ; ses réglages sont dans `pc_control_settings.json` (données utilisateur de JARVIS).

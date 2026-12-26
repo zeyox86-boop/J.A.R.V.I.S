@@ -18,9 +18,12 @@ block_cipher = None
 datas = [
     (str(ROOT / "config" / "system_prompt.txt"), "config"),
     (str(ROOT / "assets"), "assets"),
+    (str(ROOT / "pc_control" / "prompts"), "pc_control/prompts"),
 ]
 
 hiddenimports = [
+    'pynput.keyboard._win32', 'pynput.mouse._win32', 'pyautogui', 'pyperclip', 'send2trash',
+    'pc_control', 'pc_control.planner', 'pc_control.bridge', 'pc_control.app',
     "pyttsx3.drivers",
     "pyttsx3.drivers.sapi5",
     "speech_recognition",
@@ -28,7 +31,7 @@ hiddenimports = [
 ]
 
 excludes = [
-    "tkinter", "matplotlib", "numpy", "pandas", "scipy", "IPython",
+    "tkinter", "matplotlib", "pandas", "scipy", "IPython",
     "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "PySide6.QtQml",
     "PySide6.QtQuick", "PySide6.Qt3DCore", "PySide6.QtMultimedia",
 ]

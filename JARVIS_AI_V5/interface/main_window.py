@@ -17,7 +17,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-    QMainWindow, QMessageBox, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
+    QInputDialog, QMainWindow, QMessageBox, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from actions.registry import ActionManager, open_logs_folder
@@ -29,12 +29,14 @@ from config.settings import SettingsManager
 from core.logger import get_logger
 from core.system_monitor import SystemMonitor, format_value
 from interface.components.arc_reactor import ArcReactorWidget
+from interface.answer_card import AnswerCard
 from interface.bubble import BubbleWindow
 from interface.components.chat_widget import ChatWidget
 from interface.hud import Chip, Panel, RingGauge, TapButton, Waveform
 from interface.pages.settings_page import SettingsPage
 from interface.theme import STYLESHEET
 from interface.workers import ChatStreamWorker, FunctionWorker, PollingWorker
+from pc_control.bridge import PcController
 from memory.database import MemoryStore
 from security.secrets import SecretStore
 from voice.speech import MIC_MISSING_MESSAGE, SpeechToText, TextToSpeech, availability
@@ -128,7 +130,16 @@ class MainWindow(QMainWindow):
         self._voice_turn = False      # the next question was spoken (mic or wake word)
         self._turn_spoken = False     # the current exchange must be read aloud
         self._mic_broken = False      # PyAudio/microphone missing: stop all mic retries
+        self._confirm_box: QMessageBox | None = None  # open PC confirmation, if any
+        self.pc = PcController(parent=self)
+        self.pc.confirm_requested.connect(self._on_pc_confirm)
+        self.pc.ask_requested.connect(self._on_pc_ask)
+        self.pc.notify.connect(lambda m: self.statusBar().showMessage(m, 6000))
+        self.pc.finished.connect(self._on_pc_done)
+        self.pc.failed.connect(self._on_pc_failed)
+        self.pc.status_changed.connect(lambda _s: self._refresh_capabilities())
         self.bubble = BubbleWindow()
+        self.answer_card = AnswerCard(self.bubble)
 
         self.setWindowTitle("J.A.R.V.I.S. AI V5.0 — Stark Industries Edition")
         self.resize(1480, 900)
@@ -240,6 +251,8 @@ class MainWindow(QMainWindow):
 
         chat_panel = Panel("Chat avec J.A.R.V.I.S.")
         self.chat = ChatWidget()
+        self.chat.pc_toggle.toggled.connect(self._on_pc_toggle)
+        self.chat.estop_btn.clicked.connect(self._on_estop)
         self.chat.send_requested.connect(self.send_message)
         self.chat.voice_requested.connect(self.listen_once)
         self.chat.stop_requested.connect(self.stop_stream)
@@ -361,6 +374,14 @@ class MainWindow(QMainWindow):
         proto.addWidget(self.btn_standby, 1, 1)
         pp.add_layout(proto)
         rv.addWidget(pp)
+
+        cp = Panel("Capacités réelles")
+        cp.setMinimumHeight(128)
+        self.tel_caps = QLabel()
+        self.tel_caps.setProperty("role", "dim")
+        self.tel_caps.setWordWrap(True)
+        cp.add(self.tel_caps)
+        rv.addWidget(cp)
 
         tp = Panel("Télémétrie réelle")
         self.tel_battery = QLabel()
@@ -517,6 +538,11 @@ class MainWindow(QMainWindow):
             return
         self._turn_spoken, self._voice_turn = self._voice_turn, False
         self.chat.add_user(text)
+        if self._turn_spoken:
+            self.answer_card.show_exchange(text)   # question shown while JARVIS listens and answers
+        if self.chat.pc_toggle.isChecked():
+            self._run_pc(text)
+            return
         self.bubble.set_text("Je réfléchis…")
         if not self.settings.settings.api_stream:
             self._send_blocking(text)
@@ -554,6 +580,8 @@ class MainWindow(QMainWindow):
         self.refresh_providers()
         spoken_turn = self._turn_spoken
         self._turn_spoken = False
+        if spoken_turn:
+            self.answer_card.set_answer(text)     # answer text stays readable while it is spoken
         wanted = self.settings.settings.voice_enabled or spoken_turn
         if wanted and not self._muted and self.voice_status.tts:
             if spoken_turn:
@@ -571,6 +599,8 @@ class MainWindow(QMainWindow):
     def _on_chat_error(self, message: str) -> None:
         self.chat.end_stream()
         self.chat.add_system(f"Erreur : {message}")
+        if self._turn_spoken:
+            self.answer_card.set_answer(f"Erreur : {message}")
         self._set_state("error", message[:140])
         self.refresh_providers()
         self._end_turn()
@@ -585,6 +615,89 @@ class MainWindow(QMainWindow):
         self.reactor_small.set_state(self.reactor.state)
         self.state_label.setText(STATE_TEXT.get(state, "PRÊT"))
         self.state_detail.setText(detail)
+
+    # ================================================================ PC control
+    def _on_pc_toggle(self, checked: bool) -> None:
+        """Activation explicite : consentement, puis préparation du moteur (Ollama, arrêt d'urgence)."""
+        if not checked:
+            self.pc.shutdown()
+            self.chat.add_system("Contrôle du PC désactivé.")
+            self._refresh_capabilities()
+            return
+        answer = QMessageBox.question(
+            self, "Activer le contrôle du PC",
+            "JARVIS pourra déplacer la souris, taper au clavier et gérer les fenêtres de ce PC, "
+            "uniquement pour les instructions que vous donnez.\n\n"
+            "• Chaque action sensible (envoi de message, suppression, fermeture de fenêtre) "
+            "demande votre confirmation.\n"
+            "• Arrêt d'urgence : bouton ARRÊT D'URGENCE ou Ctrl+Alt+X.\n"
+            "• Ollama doit être lancé en local avec le modèle configuré.\n\nActiver le contrôle du PC ?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            self.chat.pc_toggle.blockSignals(True)
+            self.chat.pc_toggle.setChecked(False)
+            self.chat.pc_toggle.blockSignals(False)
+            self._refresh_capabilities()
+            return
+        self.chat.add_system("Contrôle du PC activé : vérification d'Ollama et du moteur…")
+        worker = FunctionWorker(self.pc.ensure_runtime, parent=self)
+        worker.succeeded.connect(lambda _r: self.chat.add_system(self._pc_status_line()))
+        worker.failed.connect(lambda m: self.chat.add_system(f"Contrôle du PC indisponible : {m}"))
+        self._track(worker)
+        worker.start()
+        self._refresh_capabilities()
+
+    def _pc_status_line(self) -> str:
+        st = self.pc.status
+        if st is None:
+            return "Contrôle du PC : état indisponible."
+        return (f"Contrôle du PC : {st.platform_text} · {st.ollama_text} · {st.model_text} · "
+                f"{st.estop_text}")
+
+    def _run_pc(self, text: str) -> None:
+        if not self.pc.run(text):
+            self.chat.add_system("Une action sur le PC est déjà en cours : attendez la fin ou utilisez ARRÊT D'URGENCE.")
+            return
+        self.chat.set_busy(True)
+        self._set_state("thinking", "Contrôle du PC en cours…")
+
+    def _on_pc_done(self, report) -> None:
+        self.chat.set_busy(False)
+        verdict = "Réussi" if report.success else "Non terminé"
+        self.chat.add_assistant(f"[{verdict}] {report.summary}")
+        self._after_answer(report.summary, "Contrôle du PC")
+
+    def _on_pc_failed(self, message: str) -> None:
+        self.chat.set_busy(False)
+        self.chat.add_system(f"Contrôle du PC : {message}")
+        if self._turn_spoken:
+            self.answer_card.set_answer(f"Contrôle du PC : {message}")
+        self._set_state("error", message[:140])
+        self._end_turn()
+
+    def _on_pc_confirm(self, text: str, pending) -> None:
+        box = QMessageBox(QMessageBox.Icon.Question, "Confirmation requise",
+                          f"JARVIS veut effectuer cette action :\n\n{text}\n\nAutoriser ?", parent=self)
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        self._confirm_box = box
+        allowed = box.exec() == QMessageBox.StandardButton.Yes
+        self._confirm_box = None
+        self.chat.add_system(("Action autorisée : " if allowed else "Action refusée : ") + text)
+        PcController.answer(pending, allowed)
+
+    def _on_pc_ask(self, question: str, pending) -> None:
+        value, ok = QInputDialog.getText(self, "JARVIS demande une précision", question)
+        PcController.answer(pending, value.strip() if ok else "")
+
+    def _on_estop(self) -> None:
+        self.pc.emergency_stop()
+        if self._confirm_box is not None:
+            self._confirm_box.reject()   # the pending confirmation is refused
+        self.chat.add_system("ARRÊT D'URGENCE : l'action en cours est interrompue.")
+        self.chat.set_busy(False)
+        self._set_state("idle", "Arrêt d'urgence demandé")
 
     # ================================================================ voice
     def _speak_async(self, text: str, then=None) -> None:
@@ -824,7 +937,31 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Exporté : {path}", 5000)
 
     # ================================================================ telemetry
+    def _refresh_capabilities(self) -> None:
+        """Capacités réelles : chaque ligne reflète l'état mesuré, sans valeur de remplacement."""
+        v = self.voice_status
+        if not v.tts:
+            speech = f"Parole : indisponible ({v.tts_reason})"
+        elif self._muted:
+            speech = "Parole : disponible · coupée (muet activé)"
+        elif not self.settings.settings.voice_enabled:
+            speech = "Parole : disponible · désactivée dans les réglages (les questions vocales restent lues)"
+        else:
+            speech = "Parole : active (pyttsx3)"
+        mic = "Micro : " + ("disponible" if v.stt else f"indisponible ({v.stt_reason})")
+        if not self.chat.pc_toggle.isChecked():
+            pc = "Contrôle du PC : désactivé (bouton « Contrôle PC » du chat)"
+        elif self.pc.status is None:
+            pc = "Contrôle du PC : activé · vérification en cours…"
+        else:
+            st = self.pc.status
+            pc = ("Contrôle du PC : activé · " + ("prêt" if st.ready else "non prêt") +
+                  f" · {st.ollama_text} · {st.model_text} · arrêt d'urgence : "
+                  + (st.estop_text if st.estop_ok else "indisponible"))
+        self.tel_caps.setText(f"{speech}\n{mic}\n{pc}")
+
     def _on_snapshot(self, snap) -> None:
+        self._refresh_capabilities()
         self.ring_cpu.set_value(snap.cpu_percent)
         self.ring_ram.set_value(snap.ram_percent)
         disk = format_value(snap.disk_percent)
@@ -859,6 +996,9 @@ class MainWindow(QMainWindow):
         self._workers.append(worker)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if self.pc.busy:
+            self.pc.emergency_stop()
+        self.pc.shutdown()
         if self._wake_running():
             self._wake.stop()
             self._wake.wait(6000)

@@ -10,7 +10,8 @@ cd /d "%~dp0"
 
 echo [1/4] Recherche de Python...
 set "PY="
-where py >nul 2>nul && set "PY=py -3"
+py -3.12 --version >nul 2>nul && set "PY=py -3.12"
+if not defined PY where py >nul 2>nul && set "PY=py -3"
 if not defined PY where python >nul 2>nul && set "PY=python"
 if not defined PY (
     echo ERREUR : Python 3.10 ou plus introuvable.
@@ -45,7 +46,12 @@ if errorlevel 1 (
     copy /y requirements.txt .venv\requirements.installed >nul
 )
 "%VPY%" -c "import pyaudio" >nul 2>nul
-if errorlevel 1 echo AVERTISSEMENT : PyAudio absent, le micro restera desactive.
+if errorlevel 1 (
+    echo Installation de PyAudio pour le micro (optionnel)...
+    "%VPY%" -m pip install PyAudio >nul 2>nul
+)
+"%VPY%" -c "import pyaudio" >nul 2>nul
+if errorlevel 1 echo AVERTISSEMENT : PyAudio absent, le micro restera desactive. Installez Python 3.12 puis relancez RUN_DEV.bat.
 
 echo [4/4] Lancement de J.A.R.V.I.S...
 if exist ".venv\Scripts\pythonw.exe" (
