@@ -47,7 +47,7 @@ if errorlevel 1 (
 )
 "%VPY%" -c "import pyaudio" >nul 2>nul
 if errorlevel 1 (
-    echo Installation de PyAudio pour le micro (optionnel)...
+    echo Installation de PyAudio pour le micro...
     "%VPY%" -m pip install PyAudio >nul 2>nul
 )
 "%VPY%" -c "import pyaudio" >nul 2>nul
