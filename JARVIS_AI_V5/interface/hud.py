@@ -8,8 +8,8 @@ A value of None is drawn as "N/A".
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QRadialGradient
 from PySide6.QtWidgets import QFrame, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from interface.theme import ARC_BLUE, BORDER, TEXT_DIM
@@ -57,7 +57,7 @@ class RingGauge(QWidget):
         super().__init__(parent)
         self.caption = caption
         self._value: float | None = None
-        self.setMinimumSize(120, 130)
+        self.setMinimumSize(105, 112)
 
     def set_value(self, percent: float | None) -> None:
         self._value = None if percent is None else max(0.0, min(100.0, float(percent)))
@@ -96,7 +96,7 @@ class Waveform(QWidget):
         super().__init__(parent)
         self._samples: list[float] = []
         self._color = QColor(color)
-        self.setMinimumHeight(56)
+        self.setMinimumHeight(42)
 
     def set_samples(self, samples: list[float]) -> None:
         self._samples = [max(0.0, min(1.0, float(v))) for v in samples]
@@ -122,11 +122,62 @@ class Waveform(QWidget):
         p.end()
 
 
+class Backdrop(QWidget):
+    """Fond du HUD : dégradé, grille fine et cadre incurvé."""
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        w, h = self.width(), self.height()
+        glow = QRadialGradient(QPointF(w / 2, h * 0.42), max(w, h) * 0.65)
+        glow.setColorAt(0.0, QColor(18, 58, 82))
+        glow.setColorAt(0.55, QColor(8, 26, 42))
+        glow.setColorAt(1.0, QColor(3, 9, 16))
+        p.fillRect(self.rect(), glow)
+        p.setPen(QPen(QColor(90, 180, 220, 18), 1))
+        for x in range(0, w, 32):
+            p.drawLine(x, 0, x, h)
+        for y in range(0, h, 32):
+            p.drawLine(0, y, w, y)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        frame = QPainterPath(QPointF(4, 6))
+        frame.quadTo(w / 2, 22, w - 4, 6)
+        frame.lineTo(w - 4, h - 4)
+        frame.quadTo(w / 2, h - 18, 4, h - 4)
+        frame.closeSubpath()
+        p.setPen(QPen(QColor(120, 215, 250, 110), 1.5))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(frame)
+        p.end()
+
+
 class TapButton(QPushButton):
     """Circular push-to-talk button."""
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        c = QPointF(self.width() / 2, self.height() / 2)
+        r = min(self.width(), self.height()) / 2 - 2
+        color = QColor(80, 255, 200) if self.isChecked() else QColor(125, 225, 255)
+        if not self.isEnabled():
+            color = QColor(TEXT_DIM)
+        p.setBrush(QColor(8, 40, 60, 220))
+        for frac, alpha, width in ((1.0, 60, 1), (0.84, 110, 1), (0.68, 255, 2.5)):
+            ring = QColor(color)
+            ring.setAlpha(alpha)
+            p.setPen(QPen(ring, width))
+            p.drawEllipse(c, r * frac, r * frac)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(color, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        u = r * 0.1
+        p.drawRoundedRect(QRectF(c.x() - 1.3 * u, c.y() - 3.2 * u, 2.6 * u, 4.4 * u), 1.3 * u, 1.3 * u)
+        p.drawArc(QRectF(c.x() - 2.3 * u, c.y() - 2.0 * u, 4.6 * u, 4.4 * u), 180 * 16, 180 * 16)
+        p.drawLine(QPointF(c.x(), c.y() + 2.4 * u), QPointF(c.x(), c.y() + 3.6 * u))
+        p.end()
 
     def __init__(self, text: str = "MIC", parent=None) -> None:
         super().__init__(text, parent)
         self.setObjectName("mic")
         self.setCheckable(True)  # checked while listening
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(QSize(88, 88))

@@ -130,6 +130,48 @@ def pick_voice(voices: list, preferred: str = "") -> tuple[str | None, str]:
     return None, "Aucune voix française installée : voix par défaut de Windows utilisée."
 
 
+_CODE_RE = re.compile(r"```.*?(```|$)", re.DOTALL)
+_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_URL_RE = re.compile(r"https?://\S+")
+_MARKUP_RE = re.compile(r"[*_`#>|~]+")
+
+
+def clean_for_speech(text: str) -> str:
+    """Retire le code, les liens et la mise en forme : ils ne se lisent pas à voix haute."""
+    text = _CODE_RE.sub(" Le code est affiché à l'écran. ", text)
+    text = _LINK_RE.sub(r"\1", text)
+    text = _URL_RE.sub("un lien", text)
+    text = _MARKUP_RE.sub("", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+class _LevelTap:
+    """Enveloppe le flux du micro pour mesurer le niveau réel pendant la capture."""
+
+    def __init__(self, stream, width: int, callback) -> None:
+        self._stream = stream
+        self._width = width
+        self._callback = callback
+
+    def read(self, size):
+        data = self._stream.read(size)
+        level = audio_levels_rms(data, self._width)
+        self._callback(min(1.0, level * 8.0))     # la parole normale reste sous 0,12 RMS
+        return data
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def audio_levels_rms(raw: bytes, sample_width: int = 2) -> float:
+    """Niveau RMS (0 à 1) d'un bloc PCM 16 bits."""
+    if sample_width != 2 or len(raw) < 2:
+        return 0.0
+    arr = array.array("h")
+    arr.frombytes(raw[: len(raw) // 2 * 2])
+    return math.sqrt(sum(v * v for v in arr) / len(arr)) / 32768.0
+
+
 def _com_initialise() -> bool:
     """Initialise COM for the current thread (Windows only). Returns True if it was done."""
     try:
@@ -168,7 +210,8 @@ class TextToSpeech:
         engine.setProperty("volume", self.volume)
 
     def speak(self, text: str) -> None:
-        if not text.strip():
+        text = clean_for_speech(text)
+        if not text:
             return
         if pyttsx3 is None:
             raise VoiceError("pyttsx3 n'est pas installé : synthèse vocale indisponible.")
@@ -206,6 +249,7 @@ class SpeechToText:
         self.language = language
         self.last_levels: list[float] = []
         self.last_prosody: _prosody.Prosody | None = None
+        self.on_level = None          # callback(0..1) appelé depuis le thread d'écoute
 
     def listen_once(self) -> str:
         """Record one utterance from the default microphone and transcribe it."""
@@ -218,6 +262,8 @@ class SpeechToText:
         try:
             with sr.Microphone() as source:
                 recognizer.adjust_for_ambient_noise(source, duration=0.5)
+                if self.on_level is not None and getattr(source, "stream", None) is not None:
+                    source.stream = _LevelTap(source.stream, source.SAMPLE_WIDTH, self.on_level)
                 audio = recognizer.listen(source, timeout=self.timeout_s,
                                           phrase_time_limit=self.phrase_limit_s)
         except OSError as exc:

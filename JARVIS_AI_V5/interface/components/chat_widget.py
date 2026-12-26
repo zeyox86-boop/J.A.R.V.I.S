@@ -33,7 +33,7 @@ class ChatWidget(QWidget):
         self.view.setAcceptRichText(True)
 
         self.input = QLineEdit()
-        self.input.setPlaceholderText("Écrivez votre message à J.A.R.V.I.S. …")
+        self.input.setPlaceholderText("Tapez ou dites une commande…")
         self.input.returnPressed.connect(self._on_send)
 
         self.send_btn = QPushButton("Envoyer")
@@ -60,22 +60,20 @@ class ChatWidget(QWidget):
         self.pc_hint.setWordWrap(True)
         self.pc_toggle.toggled.connect(self._on_pc_toggle_hint)
 
-        # Three rows so the text field keeps full width in narrow columns.
+        for b in (self.send_btn, self.voice_btn, self.stop_btn, self.pc_toggle, self.estop_btn):
+            b.setObjectName("small")
         row = QHBoxLayout()
+        row.addWidget(self.input, 1)
         row.addWidget(self.send_btn)
-        row.addWidget(self.voice_btn)
-        row.addWidget(self.stop_btn)
-        row.addStretch(1)
 
         pc_row = QHBoxLayout()
-        pc_row.addWidget(self.pc_toggle)
-        pc_row.addWidget(self.estop_btn)
-        pc_row.addStretch(1)
+        for b in (self.voice_btn, self.stop_btn, self.pc_toggle, self.estop_btn):
+            pc_row.addWidget(b)
+        self.estop_btn.setText("URGENCE")
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.view, 1)
-        layout.addWidget(self.input)
         layout.addLayout(row)
         layout.addLayout(pc_row)
         layout.addWidget(self.pc_hint)
@@ -102,18 +100,18 @@ class ChatWidget(QWidget):
     def _stamp(self) -> str:
         return datetime.now().strftime("%H:%M")
 
-    def _bubble(self, who: str, color: str, body: str) -> str:
+    def _bubble(self, who: str, color: str, body: str, stamp: str = "") -> str:
         return (f'<div style="margin:6px 0;">'
                 f'<span style="color:{color};font-weight:bold;">{escape(who)}</span>'
-                f' <span style="color:#5f8ca3;font-size:10px;">{self._stamp()}</span><br>'
+                f' <span style="color:#5f8ca3;font-size:10px;">{escape(stamp) or self._stamp()}</span><br>'
                 f'<span style="color:{TEXT};">{body}</span></div>')
 
-    def add_user(self, text: str) -> None:
-        self.view.append(self._bubble("Vous", ARC_GOLD.name(), escape(text).replace("\n", "<br>")))
+    def add_user(self, text: str, stamp: str = "") -> None:
+        self.view.append(self._bubble("Vous", ARC_GOLD.name(), escape(text).replace("\n", "<br>"), stamp))
 
-    def add_assistant(self, text: str) -> None:
+    def add_assistant(self, text: str, stamp: str = "") -> None:
         self.view.append(self._bubble("J.A.R.V.I.S.", ARC_BLUE.name(),
-                                      escape(text).replace("\n", "<br>")))
+                                      escape(text).replace("\n", "<br>"), stamp))
 
     def add_system(self, text: str) -> None:
         self.view.append(f'<div style="color:#5f8ca3;font-size:11px;margin:4px 0;">'

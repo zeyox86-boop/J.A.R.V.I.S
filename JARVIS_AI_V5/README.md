@@ -8,7 +8,7 @@ SQLite persistante, commandes Windows en liste blanche, stockage sécurisé de l
 
 | Domaine | Implémentation réelle |
 |---|---|
-| Interface | PySide6, thème HUD bleu/or, onglets Chat / Paramètres / Mémoire / Commandes |
+| Interface | PySide6, HUD bleu/or : orbe animée, transcription, paramètres, historique |
 | Réacteur | `QPainter`, vitesse de rotation liée à la charge CPU réelle, couleur liée à l'état |
 | Indicateurs | CPU, RAM, disque, réseau (sonde TCP réelle), uptime — `N/A` si non mesurable |
 | IA | Client FreeLLMAPI : `GET /models`, `POST /chat/completions`, streaming SSE, `X-Routed-Via` |
@@ -91,3 +91,15 @@ JARVIS peut agir sur ce PC (souris, clavier, fenêtres, ouverture et fermeture d
 **Arrêt d'urgence** : bouton **ARRÊT D'URGENCE** ou raccourci **Ctrl+Alt+X**. Il interrompt l'action en cours et refuse les confirmations en attente.
 
 Limites : les mots de passe ne sont jamais saisis ni lus ; les terminaux et gestionnaires de mots de passe sont bloqués ; Win+R, Win+X, Ctrl+Alt+Suppr et Ctrl+Maj+Échap sont refusés. Le module est dans `pc_control/` ; ses réglages sont dans `pc_control_settings.json` (données utilisateur de JARVIS).
+
+## Nouveautés : HUD, voix, commandes directes, transcriptions
+
+* **Interface** : orbe centrale animée, transcription à gauche, réacteur et télémétrie à droite.
+* **Bulle** : dites « Jarvis » ; elle répond « Oui, Monsieur ? », s'anime avec votre voix puis avec sa réponse. Un clic la ferme.
+* **Transcriptions** : chaque échange (voix, texte, action sur le PC) est enregistré ; la dernière est rouverte au démarrage. Bouton **HISTORIQUE** : rechercher, relire, exporter en `.txt`, reprendre, supprimer.
+* **Commandes directes** (bouton **Contrôle PC** activé, sans Ollama) :
+  « ouvre Chrome », « ouvre YouTube », « ouvre mes téléchargements », « cherche … sur Google / YouTube »,
+  « monte / baisse / coupe le son », « pause », « musique suivante », « prends une capture d'écran »,
+  « affiche le bureau », « écris … », « appuie sur entrée », « copie », « colle », « sélectionne tout »,
+  « enregistre », « crée un dossier … sur le bureau », « ferme … » (avec confirmation).
+* Les demandes composées (« ouvre le Bloc-notes et écris bonjour ») passent par l'agent, qui demande toujours Ollama.
